@@ -620,12 +620,13 @@ bool prepareWaterGlow(Cheat& c)
 
 // --- BUILD ------------------------------------------------------------------------------------
 
-// or dword [r15],imm8 raises a "can't build here" flag; imm 0 makes it a no-op.
+// or dword [rdi],imm8 raises a "can't build here" flag; imm 0 makes it a no-op.
+// (Patch 1.0.2: the flag pointer moved from r15 to rdi, so 41 83 0F became 83 0F.)
 bool prepareBuildFlag(Cheat& c, const char* name, const char* aobName, const char* pattern, uint8_t flag)
 {
     Hook& h = newHook();
     c.hooks = {&h};
-    return inPlace(h, name, find(aobName, pattern), {0x41, 0x83, 0x0F, flag}, {0x41, 0x83, 0x0F, 0x00});
+    return inPlace(h, name, find(aobName, pattern), {0x83, 0x0F, flag}, {0x83, 0x0F, 0x00});
 }
 
 bool prepareAltarFar(Cheat& c)
@@ -742,7 +743,7 @@ bool prepareCenterCamera(Cheat& c)
                        {0xF3, 0x0F, 0x11, 0x46, 0x34}, [](patch::Emitter& e, uintptr_t back) {
                            e.bytes({0xF3, 0x0F, 0x11, 0x46, 0x34}).bytes({0xC7, 0x46, 0x34}).imm32(0).jmpAbs(back);
                        });
-    ok = caveHook(b, "Center Camera Y", find("camera_offset_b", "F3 0F 11 4E 38"), {0xF3, 0x0F, 0x11, 0x4E, 0x38},
+    ok = caveHook(b, "Center Camera Y", find("camera_offset_b", "F3 0F 11 4E 38 66 0F 6E C8"), {0xF3, 0x0F, 0x11, 0x4E, 0x38},
                   [](patch::Emitter& e, uintptr_t back) {
                       e.bytes({0xF3, 0x0F, 0x11, 0x4E, 0x38}).bytes({0xC7, 0x46, 0x38}).imm32(0).jmpAbs(back);
                   }) && ok;
@@ -829,7 +830,7 @@ bool prepareStackSize(Cheat& c)
                     });
 }
 
-// Building material: movzx edx,byte [r14+454h] reads the selected block id from the build tool
+// Building material: movzx edx,byte [r14+458h] (454h before patch 1.0.2) reads the selected block id from the build tool
 // state (which the game itself writes). Write our id there first.
 uint8_t* g_blockId = nullptr;
 
@@ -840,13 +841,13 @@ bool prepareBlockId(Cheat& c)
     g_blockId = dataB();
     *g_blockId = uint8_t(c.info.def);
     c.onValue = [](Cheat& self) { *g_blockId = uint8_t(self.cur + 0.5f); };
-    return caveHook(h, "Block Material", find("id_building_block", "41 0F B6 96 54 04 00 00"),
-                    {0x41, 0x0F, 0xB6, 0x96, 0x54, 0x04, 0x00, 0x00}, [](patch::Emitter& e, uintptr_t back) {
+    return caveHook(h, "Block Material", find("id_building_block", "41 0F B6 96 58 04 00 00 48 8B 8E E8 00 00 00"),
+                    {0x41, 0x0F, 0xB6, 0x96, 0x58, 0x04, 0x00, 0x00}, [](patch::Emitter& e, uintptr_t back) {
                         e.bytes({0x50});                                        // push rax
                         e.ripRel({0x8A, 0x05}, g_blockId);                      // mov al,[id]
-                        e.bytes({0x41, 0x88, 0x86, 0x54, 0x04, 0x00, 0x00});    // mov [r14+454h],al
+                        e.bytes({0x41, 0x88, 0x86, 0x58, 0x04, 0x00, 0x00});    // mov [r14+458h],al
                         e.bytes({0x58});                                        // pop rax
-                        e.bytes({0x41, 0x0F, 0xB6, 0x96, 0x54, 0x04, 0x00, 0x00}); // movzx edx,byte [r14+454h]
+                        e.bytes({0x41, 0x0F, 0xB6, 0x96, 0x58, 0x04, 0x00, 0x00}); // movzx edx,byte [r14+458h]
                         e.jmpAbs(back);
                     });
 }
@@ -1022,12 +1023,12 @@ void buildRegistry()
     add(toggleSlider("World", "WATER", "Water Glow", 0.0f, 50.0f, 25.0f, 0.5f, "%.1f"), prepareWaterGlow);
 
     add(toggle("Build", "BUILDING", "Build Outside Altar"),
-        [](Cheat& c) { return prepareBuildFlag(c, "Build Outside Altar", "altar_area", "41 83 0F 02 8B C3", 0x02); });
+        [](Cheat& c) { return prepareBuildFlag(c, "Build Outside Altar", "altar_area", "83 0F 02 8B C3 F6 C3 08", 0x02); });
     add(toggle("Build", "BUILDING", "Build in Shroud"), [](Cheat& c) {
-        return prepareBuildFlag(c, "Build in Shroud", "fog_area", "41 83 0F 04 F3 0F 10 44 24", 0x04);
+        return prepareBuildFlag(c, "Build in Shroud", "fog_area", "83 0F 04 F3 0F 10 44 24", 0x04);
     });
     add(toggle("Build", "BUILDING", "Build in Crypts"),
-        [](Cheat& c) { return prepareBuildFlag(c, "Build in Crypts", "crypt_area", "41 83 0F 10 * * 0F 2F D5", 0x10); });
+        [](Cheat& c) { return prepareBuildFlag(c, "Build in Crypts", "crypt_area", "83 0F 10 EB * 0F 2F D5", 0x10); });
     add(toggle("Build", "BUILDING", "Altar From Any Distance"), prepareAltarFar);
     add(slider("Build", "BUILDING", "Build Range", 3.0f, 32.0f, 3.0f, 1.0f, "%.0f"), prepareBuildRange);
     add(toggleSlider("Build", "BUILDING", "Block Material", 0.0f, 255.0f, 167.0f, 1.0f, "id %.0f"), prepareBlockId);
