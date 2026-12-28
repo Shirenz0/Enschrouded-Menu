@@ -18,6 +18,8 @@ void installHooks();
 
 // Subclasses the game window found through vkCreateWin32SurfaceKHR.
 void attachWindow(HWND hwnd);
+// The attached game window, or null before vkCreateWin32SurfaceKHR.
+HWND window();
 
 // Edge-detects F2 while the game window has focus. Called once per present.
 void pollHotkey();

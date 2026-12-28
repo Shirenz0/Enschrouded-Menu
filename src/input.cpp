@@ -185,6 +185,11 @@ void installHooks()
     hookImport("ClipCursor", &hookClipCursor, g_realClipCursor);
 }
 
+HWND window()
+{
+    return g_hwnd.load();
+}
+
 void attachWindow(HWND hwnd)
 {
     if (!hwnd || g_hwnd.load() == hwnd)

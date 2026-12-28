@@ -7,6 +7,7 @@
 #include "cheats.h"
 
 #include "log.h"
+#include "overlay.h"
 #include "patch.h"
 
 #include <windows.h>
@@ -562,60 +563,138 @@ bool prepareGlider(Cheat& c)
 
 // --- WORLD ------------------------------------------------------------------------------------
 
-bool prepareAlwaysDay(Cheat& c)
+// World clock store in the daytime update (sub_140ee2f90 on build 27410447):
+// mov [rdi+48h],rax ; cmp rax,[r15]. rax = current in-game time, 32.32 fixed point, hour*1000 in
+// the high dword at +4Ch; [r15]/[r14] = day window start/end. Always Day and Freeze Time share
+// this cave, each with a flag byte; the hook is on while either flag is set.
+// Freeze Time keeps the first time it sees and stores that every update (the game recomputes the
+// time from its clock each update, so turning Freeze off jumps to the real time again).
+// The cmp stays last: its flags are used after we return.
+Hook* g_clock = nullptr;
+uint8_t* g_dayFlag = nullptr;
+uint8_t* g_freezeFlag = nullptr;
+uint8_t* g_frozenSet = nullptr;
+uintptr_t* g_frozenTime = nullptr;
+uint8_t* g_hourFlag = nullptr; // Time of Day: pin the hour to *g_hourVal (hour*1000)
+uint32_t* g_hourVal = nullptr;
+
+bool prepareClock()
 {
-    // World clock store: mov [rdi+48h],rax ; cmp rax,[r15]. 32.32 fixed point, hour*1000 in the
-    // high dword at +4Ch; pin it to 12000 (midday). The cmp's flags are used after we return.
-    Hook& h = newHook();
-    c.hooks = {&h};
-    return caveHook(h, "Always Day", find("day_time", "48 89 47 48 49 3B 07"),
+    if (g_clock)
+        return g_clock->ready;
+    g_clock = &newHook();
+    g_dayFlag = dataB();
+    g_freezeFlag = dataB();
+    g_frozenSet = dataB();
+    g_hourFlag = dataB();
+    g_hourVal = static_cast<uint32_t*>(take(4, 4));
+    *g_hourVal = 12000;
+    g_frozenTime = dataPtr();
+    return caveHook(*g_clock, "World Clock", find("day_time", "48 89 47 48 49 3B 07"),
                     {0x48, 0x89, 0x47, 0x48, 0x49, 0x3B, 0x07}, [](patch::Emitter& e, uintptr_t back) {
-                        e.bytes({0x48, 0x89, 0x47, 0x48})            // mov [rdi+48h],rax
-                            .bytes({0xC7, 0x47, 0x4C}).imm32(12000)  // mov dword [rdi+4Ch],12000
-                            .bytes({0x49, 0x3B, 0x07})               // cmp rax,[r15]
-                            .jmpAbs(back);
+                        e.ripRel({0x80, 0x3D}, g_freezeFlag, 1).bytes({0x00}); // cmp byte [freeze],0
+                        size_t toStore = e.jcc(0x74);                          // je store
+                        e.ripRel({0x80, 0x3D}, g_frozenSet, 1).bytes({0x00});  // cmp byte [set],0
+                        size_t toUse = e.jcc(0x75);                            // jne use
+                        e.ripRel({0x48, 0x89, 0x05}, g_frozenTime);            // mov [frozen],rax
+                        e.ripRel({0xC6, 0x05}, g_frozenSet, 1).bytes({0x01});  // mov byte [set],1
+                        e.bind(toUse);
+                        e.ripRel({0x48, 0x8B, 0x05}, g_frozenTime);            // mov rax,[frozen]
+                        e.bind(toStore);
+                        e.bytes({0x48, 0x89, 0x47, 0x48});                     // mov [rdi+48h],rax
+                        e.ripRel({0x80, 0x3D}, g_dayFlag, 1).bytes({0x00});    // cmp byte [day],0
+                        size_t toHour = e.jcc(0x74);                           // je hour
+                        e.bytes({0xC7, 0x47, 0x4C}).imm32(12000);              // mov dword [rdi+4Ch],12000
+                        e.bind(toHour);
+                        e.ripRel({0x80, 0x3D}, g_hourFlag, 1).bytes({0x00});   // cmp byte [hour],0
+                        size_t toCmp = e.jcc(0x74);                            // je cmp
+                        e.bytes({0x50});                                       // push rax
+                        e.ripRel({0x8B, 0x05}, g_hourVal);                     // mov eax,[hourVal]
+                        e.bytes({0x89, 0x47, 0x4C});                           // mov [rdi+4Ch],eax
+                        e.bytes({0x58});                                       // pop rax
+                        e.bind(toCmp);
+                        e.bytes({0x49, 0x3B, 0x07});                           // cmp rax,[r15]
+                        e.jmpAbs(back);
                     });
 }
 
-// movss [rbp+disp32],xmmN replaced by a constant store (water render parameters).
-template <uint8_t B4, uint8_t B5> void emitRbpZero(patch::Emitter& e, uintptr_t back)
+bool applyClockFlag(uint8_t* flag, bool on)
 {
-    e.bytes({0xC7, 0x85, B4, B5, 0x00, 0x00}).imm32(0); // mov dword [rbp+disp],0
-    e.jmpAbs(back);
+    *flag = on ? 1 : 0;
+    if (flag == g_freezeFlag && !on)
+        *g_frozenSet = 0; // next Freeze captures the time of that moment
+    bool want = *g_dayFlag || *g_freezeFlag || *g_hourFlag;
+    bool now = apply(*g_clock, want);
+    if (now != want) { // could not patch: undo the flag
+        *flag = 0;
+        return false;
+    }
+    return on;
+}
+
+// Water render parameters live in one big stack struct of the render setup function. The CT wrote
+// them with movss [rbp+disp],xmmN; since build 27410447 the compiler writes them inside 16-byte
+// vector stores (movaps/movups [rbp+disp],xmmN), and each field has two stores (a block copy and
+// the computed value). Each cave replays the original store, then writes our value into the
+// field's lane. Field offsets 0x5AC0 / 0x3994 / 0x6350 are unchanged from the CT.
+template <typename SetField> bool vecStoreHook(Hook& h, const char* name, uintptr_t site, Bytes orig, SetField set)
+{
+    return caveHook(h, name, site, orig, [orig, set](patch::Emitter& e, uintptr_t back) {
+        e.bytes(orig); // original movaps/movups [rbp+disp],xmmN (rbp-relative, safe to move)
+        set(e);
+        e.jmpAbs(back);
+    });
+}
+
+void emitRbpZero(patch::Emitter& e, uint32_t disp)
+{
+    e.bytes({0xC7, 0x85}).imm32(disp).imm32(0); // mov dword [rbp+disp],0
 }
 
 bool prepareTransparentWater(Cheat& c)
 {
+    // movups [rbp+5AC0h],xmm1 (lane 0 = transparency). One store only.
     Hook& h = newHook();
     c.hooks = {&h};
-    return caveHook(h, "Transparent Water", find("transparent_water", "F3 0F 11 8D C0 5A 00 00"),
-                    {0xF3, 0x0F, 0x11, 0x8D, 0xC0, 0x5A, 0x00, 0x00}, emitRbpZero<0xC0, 0x5A>);
+    return vecStoreHook(h, "Transparent Water", find("transparent_water", "0F 11 8D C0 5A 00 00"),
+                        {0x0F, 0x11, 0x8D, 0xC0, 0x5A, 0x00, 0x00}, [](patch::Emitter& e) { emitRbpZero(e, 0x5AC0); });
 }
 
 bool prepareInvisibleWater(Cheat& c)
 {
-    Hook& h = newHook();
-    c.hooks = {&h};
-    return caveHook(h, "Invisible Water", find("invisible_water", "F3 0F 11 8D 94 39 00 00"),
-                    {0xF3, 0x0F, 0x11, 0x8D, 0x94, 0x39, 0x00, 0x00}, emitRbpZero<0x94, 0x39>);
+    // movaps [rbp+3990h],xmm1 (lane 1 = 0x3994), block copy and computed store.
+    Hook& a = newHook();
+    Hook& b = newHook();
+    c.hooks = {&a, &b};
+    auto zero = [](patch::Emitter& e) { emitRbpZero(e, 0x3994); };
+    bool ok = vecStoreHook(a, "Invisible Water A", find("invisible_water_a", "0F 29 8D 90 39 00 00 0F 29"),
+                           {0x0F, 0x29, 0x8D, 0x90, 0x39, 0x00, 0x00}, zero);
+    return vecStoreHook(b, "Invisible Water B", find("invisible_water_b", "0F 29 8D 90 39 00 00 0F 10"),
+                        {0x0F, 0x29, 0x8D, 0x90, 0x39, 0x00, 0x00}, zero) && ok;
+}
+
+float* g_glow = nullptr;
+
+void emitGlow(patch::Emitter& e)
+{
+    e.bytes({0x50});                                      // push rax
+    e.ripRel({0x8B, 0x05}, g_glow);                       // mov eax,[glow]
+    e.bytes({0x89, 0x85}).imm32(0x6350);                  // mov [rbp+6350h],eax
+    e.bytes({0x58});                                      // pop rax
 }
 
 bool prepareWaterGlow(Cheat& c)
 {
-    // movss [rbp+6350h],xmm0 -> store our value instead.
-    Hook& h = newHook();
-    c.hooks = {&h};
+    // movaps [rbp+6350h],xmm0 (block copy) and movaps [rbp+6350h],xmm1 (computed), lane 0.
+    Hook& a = newHook();
+    Hook& b = newHook();
+    c.hooks = {&a, &b};
     c.value = dataF(c.info.def);
-    static float* glow;
-    glow = c.value;
-    return caveHook(h, "Water Glow", find("water_glow", "F3 0F 11 85 50 63 00 00"),
-                    {0xF3, 0x0F, 0x11, 0x85, 0x50, 0x63, 0x00, 0x00}, [](patch::Emitter& e, uintptr_t back) {
-                        e.bytes({0x50});                                   // push rax
-                        e.ripRel({0x8B, 0x05}, glow);                      // mov eax,[glow]
-                        e.bytes({0x89, 0x85, 0x50, 0x63, 0x00, 0x00});     // mov [rbp+6350h],eax
-                        e.bytes({0x58});                                   // pop rax
-                        e.jmpAbs(back);
-                    });
+    g_glow = c.value;
+    bool ok = vecStoreHook(a, "Water Glow A", find("water_glow_a", "0F 29 85 50 63 00 00"),
+                           {0x0F, 0x29, 0x85, 0x50, 0x63, 0x00, 0x00}, emitGlow);
+    return vecStoreHook(b, "Water Glow B", find("water_glow_b", "0F 29 8D 50 63 00 00"),
+                        {0x0F, 0x29, 0x8D, 0x50, 0x63, 0x00, 0x00}, emitGlow) && ok;
 }
 
 // --- BUILD ------------------------------------------------------------------------------------
@@ -631,16 +710,17 @@ bool prepareBuildFlag(Cheat& c, const char* name, const char* aobName, const cha
 
 bool prepareAltarFar(Cheat& c)
 {
-    // mov [rsi+69h],dl ; cmp qword [rbp+200h],0. Force the "in altar range" byte to 4.
-    // The cmp stays last: a je follows the return.
+    // mov [rsi+69h],dl ; cmp qword [rbp+238h],0. Force the "in altar range" byte to 4 (table).
+    // The cmp stays last: a je follows the return. Build 27410447: the frame slot moved from
+    // [rbp+200h] to [rbp+238h]; the code before it (or dl,4 / and cl,0FBh / cmove) is unchanged.
     Hook& h = newHook();
     c.hooks = {&h};
-    return caveHook(h, "Altar From Any Distance", find("altar_far", "88 56 69 48 83 BD 00 02 00 00 00"),
-                    {0x88, 0x56, 0x69, 0x48, 0x83, 0xBD, 0x00, 0x02, 0x00, 0x00, 0x00},
+    return caveHook(h, "Altar From Any Distance", find("altar_far", "88 56 69 48 83 BD 38 02 00 00 00"),
+                    {0x88, 0x56, 0x69, 0x48, 0x83, 0xBD, 0x38, 0x02, 0x00, 0x00, 0x00},
                     [](patch::Emitter& e, uintptr_t back) {
                         e.bytes({0x88, 0x56, 0x69})                                // mov [rsi+69h],dl
                             .bytes({0xC6, 0x46, 0x69, 0x04})                       // mov byte [rsi+69h],4
-                            .bytes({0x48, 0x83, 0xBD, 0x00, 0x02, 0x00, 0x00, 0x00}) // cmp qword [rbp+200h],0
+                            .bytes({0x48, 0x83, 0xBD, 0x38, 0x02, 0x00, 0x00, 0x00}) // cmp qword [rbp+238h],0
                             .jmpAbs(back);
                     });
 }
@@ -907,6 +987,542 @@ bool prepareFallHeight(Cheat& c)
                     });
 }
 
+// Build area sizes: accessor sub_140ead990 (build 27410447) returns entry r8 of a relative array in
+// a build config resource: [cfg+1C8h] = int32 offset to the array (from cfg+1C8h), [cfg+1CCh] =
+// count, entries = 3 floats (x, y, z). At the site r9 = cfg+1C8h, so the cave records r9 and
+// areaTick() scales entries 1..count-1 from the menu side (entry 0 left alone, like the table).
+// Resource memory may be read-only: protectedWrite. Originals are kept per table and put back
+// when the slider returns to 1.0x.
+struct AreaTable {
+    uintptr_t hdr = 0;
+    uint32_t count = 0;
+    float orig[32 * 3] = {};
+};
+Cheat* g_areaCheat = nullptr;
+uintptr_t* g_areaHdr = nullptr;
+std::vector<AreaTable> g_areaTables;
+float g_areaApplied = 1.0f;
+
+bool areaArray(uintptr_t hdr, float*& arr, uint32_t& count)
+{
+    int32_t rel = 0;
+    if (!safeRead(reinterpret_cast<const void*>(hdr), &rel, 4) || rel == 0 ||
+        !safeRead(reinterpret_cast<const void*>(hdr + 4), &count, 4) || count < 2 || count > 32)
+        return false;
+    arr = reinterpret_cast<float*>(hdr + intptr_t(rel));
+    return true;
+}
+
+void writeArea(AreaTable& t, float mult)
+{
+    float* arr = nullptr;
+    uint32_t count = 0;
+    if (!areaArray(t.hdr, arr, count) || count != t.count)
+        return;
+    float v[32 * 3];
+    for (uint32_t i = 3; i < count * 3; ++i)
+        v[i] = t.orig[i] * mult;
+    if (protectedWrite(arr + 3, v + 3, (count - 1) * 3 * sizeof(float)))
+        LOG("Build Area Size: %.2fx on table %p (%u sizes)", mult, reinterpret_cast<void*>(t.hdr), count);
+    else
+        LOG("Build Area Size: write to %p failed (%lu)", reinterpret_cast<void*>(arr), GetLastError());
+}
+
+void restoreAreas()
+{
+    for (AreaTable& t : g_areaTables)
+        writeArea(t, 1.0f);
+    g_areaTables.clear();
+    g_areaApplied = 1.0f;
+}
+
+void areaTick()
+{
+    if (!g_areaCheat || !g_areaCheat->on || !g_areaHdr || !*g_areaHdr)
+        return;
+    uintptr_t hdr = *g_areaHdr;
+    float mult = g_areaCheat->cur;
+    AreaTable* known = nullptr;
+    for (AreaTable& t : g_areaTables)
+        if (t.hdr == hdr)
+            known = &t;
+    if (!known) {
+        float* arr = nullptr;
+        uint32_t count = 0;
+        if (g_areaTables.size() >= 8 || !areaArray(hdr, arr, count))
+            return;
+        AreaTable t;
+        t.hdr = hdr;
+        t.count = count;
+        if (!safeRead(arr, t.orig, count * 3 * sizeof(float)))
+            return;
+        for (uint32_t i = 0; i < count * 3; ++i)
+            if (!(t.orig[i] > -10000.0f && t.orig[i] < 10000.0f)) { // NaN or not a size: not our table
+                LOG("Build Area Size: table %p does not look like sizes, skipped", reinterpret_cast<void*>(hdr));
+                return;
+            }
+        g_areaTables.push_back(t);
+        writeArea(g_areaTables.back(), mult);
+        g_areaApplied = mult;
+        return;
+    }
+    if (mult != g_areaApplied) {
+        for (AreaTable& t : g_areaTables)
+            writeArea(t, mult);
+        g_areaApplied = mult;
+    }
+}
+
+bool prepareBuildArea(Cheat& c)
+{
+    Hook& h = newHook();
+    c.hooks = {&h};
+    g_areaCheat = &c;
+    g_areaHdr = dataPtr();
+    c.customApply = [](Cheat& self, bool on) {
+        bool now = applyAll(self, on);
+        if (!on)
+            restoreAreas();
+        return now;
+    };
+    // movsd xmm0,[rdx+rax*4] ; mov eax,[rdx+rax*4+8]  (r9 = cfg+1C8h here)
+    return caveHook(h, "Build Area Size", find("build_area", "F2 0F 10 04 82 8B 44 82 08 F2 0F 11 01"),
+                    {0xF2, 0x0F, 0x10, 0x04, 0x82}, [](patch::Emitter& e, uintptr_t back) {
+                        e.ripRel({0x4C, 0x89, 0x0D}, g_areaHdr); // mov [areaHdr],r9
+                        e.bytes({0xF2, 0x0F, 0x10, 0x04, 0x82});  // movsd xmm0,[rdx+rax*4]
+                        e.jmpAbs(back);
+                    });
+}
+
+// --- PROGRESSION (build 27410447) -------------------------------------------------------------
+// XP update loop fn 0x1402eafa0: every XP source adds to a pending value; the loop adds pending to
+// the XP attribute, zeroes pending and levels up through the game's own code.
+
+// XP gain: add r8,rbx ; add [r8+rcx*4],r15d  (r15d = pending gain). Multiply r15d (16.16 fixed
+// point, saturated). rcx/rdx/rbx/r8 are used after the site; flags are not.
+uint64_t* g_xpMul = nullptr;
+
+bool prepareXpMultiplier(Cheat& c)
+{
+    Hook& h = newHook();
+    c.hooks = {&h};
+    g_xpMul = reinterpret_cast<uint64_t*>(dataPtr());
+    *g_xpMul = 65536;
+    c.onValue = [](Cheat& self) { *g_xpMul = uint64_t(self.cur * 65536.0f + 0.5f); };
+    return caveHook(h, "XP Multiplier", find("xp_gain", "4C 03 C3 45 01 3C 88 48 8B CB E8"),
+                    {0x4C, 0x03, 0xC3, 0x45, 0x01, 0x3C, 0x88}, [](patch::Emitter& e, uintptr_t back) {
+                        e.bytes({0x45, 0x85, 0xFF});                       // test r15d,r15d
+                        size_t toAdd = e.jcc(0x78);                        // js add (losses stay)
+                        e.bytes({0x50});                                   // push rax
+                        e.bytes({0x44, 0x89, 0xF8});                       // mov eax,r15d
+                        e.ripRel({0x48, 0x0F, 0xAF, 0x05}, g_xpMul);       // imul rax,[mul]
+                        e.bytes({0x48, 0xC1, 0xE8, 0x10});                 // shr rax,16
+                        e.bytes({0x48, 0x3D}).imm32(0x7FFFFFFF);           // cmp rax,7FFFFFFFh
+                        size_t toOk = e.jcc(0x76);                         // jbe ok
+                        e.bytes({0xB8}).imm32(0x7FFFFFFF);                 // mov eax,7FFFFFFFh
+                        e.bind(toOk);
+                        e.bytes({0x41, 0x89, 0xC7});                       // mov r15d,eax
+                        e.bytes({0x58});                                   // pop rax
+                        e.bind(toAdd);
+                        e.bytes({0x4C, 0x03, 0xC3});                       // add r8,rbx
+                        e.bytes({0x45, 0x01, 0x3C, 0x88});                 // add [r8+rcx*4],r15d
+                        e.jmpAbs(back);
+                    });
+}
+
+// XP value / pending XP slots, captured in the same loop (always on, read-only capture). In a
+// local world there is one player; on a self-hosted world with friends it is the last
+// player processed.
+Hook g_xpHook, g_xpPendHook;
+uintptr_t* g_xpPtr = nullptr;
+uintptr_t* g_xpPendPtr = nullptr;
+
+void prepareXpCapture()
+{
+    g_xpPtr = dataPtr();
+    g_xpPendPtr = dataPtr();
+    // xor r14b,r14b ; mov ebx,[rcx+rdx*4]   (jmp short follows, left alone)
+    if (caveHook(g_xpHook, "XP Capture", find("xp_value", "45 32 F6 8B 1C 91 EB 06"),
+                 {0x45, 0x32, 0xF6, 0x8B, 0x1C, 0x91}, [](patch::Emitter& e, uintptr_t back) {
+                     e.bytes({0x45, 0x32, 0xF6});              // xor r14b,r14b (flags as original)
+                     e.bytes({0x50});                          // push rax
+                     e.bytes({0x48, 0x8D, 0x04, 0x91});        // lea rax,[rcx+rdx*4]
+                     e.ripRel({0x48, 0x89, 0x05}, g_xpPtr);    // mov [xpPtr],rax
+                     e.bytes({0x58});                          // pop rax
+                     e.bytes({0x8B, 0x1C, 0x91});              // mov ebx,[rcx+rdx*4]
+                     e.jmpAbs(back);
+                 }))
+        apply(g_xpHook, true);
+    // xor sil,sil ; mov r15d,[rcx+rdx*4]
+    if (caveHook(g_xpPendHook, "XP Pending Capture", find("xp_pending", "40 32 F6 44 8B 3C 91 EB 03"),
+                 {0x40, 0x32, 0xF6, 0x44, 0x8B, 0x3C, 0x91}, [](patch::Emitter& e, uintptr_t back) {
+                     e.bytes({0x40, 0x32, 0xF6});              // xor sil,sil
+                     e.bytes({0x50});                          // push rax
+                     e.bytes({0x48, 0x8D, 0x04, 0x91});        // lea rax,[rcx+rdx*4]
+                     e.ripRel({0x48, 0x89, 0x05}, g_xpPendPtr); // mov [pendPtr],rax
+                     e.bytes({0x58});                          // pop rax
+                     e.bytes({0x44, 0x8B, 0x3C, 0x91});        // mov r15d,[rcx+rdx*4]
+                     e.jmpAbs(back);
+                 }))
+        apply(g_xpPendHook, true);
+}
+
+// Grant XP: adds to the pending value, so level ups run through the game. Acts as a button: the
+// toggle snaps back off.
+bool grantXp(uint32_t amount)
+{
+    if (!g_xpPendPtr || !*g_xpPendPtr)
+        return false;
+    auto* p = reinterpret_cast<uint32_t*>(*g_xpPendPtr);
+    uint32_t v = 0;
+    if (!safeRead(p, &v, 4))
+        return false;
+    uint64_t n = uint64_t(v) + amount;
+    v = n > 0x7FFFFFFF ? 0x7FFFFFFF : uint32_t(n);
+    bool ok = safeWrite(p, &v, 4);
+    LOG("Grant XP: +%u -> pending %u (%s)", amount, v, ok ? "ok" : "failed");
+    return ok;
+}
+
+// Skill points total, fn 0x1402c2540: knowledge points + skillPointsPerLevel*(level-1);
+// available = total - spent. add ecx,edx ; xor eax,eax ; mov [rbx+8],ecx -> add our bonus.
+uint32_t* g_spBonus = nullptr;
+
+bool prepareSkillPoints(Cheat& c)
+{
+    Hook& h = newHook();
+    c.hooks = {&h};
+    g_spBonus = static_cast<uint32_t*>(take(4, 4));
+    *g_spBonus = 0;
+    c.onValue = [](Cheat& self) { *g_spBonus = uint32_t(self.cur + 0.5f); };
+    return caveHook(h, "Bonus Skill Points", find("skill_total", "03 CA 33 C0 89 4B 08 89 43 04 88 03"),
+                    {0x03, 0xCA, 0x33, 0xC0, 0x89, 0x4B, 0x08}, [](patch::Emitter& e, uintptr_t back) {
+                        e.bytes({0x03, 0xCA});                    // add ecx,edx
+                        e.ripRel({0x03, 0x0D}, g_spBonus);        // add ecx,[bonus]
+                        e.bytes({0x33, 0xC0});                    // xor eax,eax (eax must be 0)
+                        e.bytes({0x89, 0x4B, 0x08});              // mov [rbx+8],ecx
+                        e.jmpAbs(back);
+                    });
+}
+
+// Dragged stack amount: per-frame read mov eax,[rdi+184h] of the inventory drag UI object;
+// [rdi+138h] = 1 while grabbing. Write our amount first. Client UI only (local player).
+uint32_t* g_dragAmount = nullptr;
+
+bool prepareDragAmount(Cheat& c)
+{
+    Hook& h = newHook();
+    c.hooks = {&h};
+    g_dragAmount = static_cast<uint32_t*>(take(4, 4));
+    *g_dragAmount = uint32_t(c.info.def);
+    c.onValue = [](Cheat& self) { *g_dragAmount = uint32_t(self.cur + 0.5f); };
+    return caveHook(h, "Dragged Item Amount", find("drag_amount", "8B 87 84 01 00 00 0F 57 C9 F3 48 0F 2A C8"),
+                    {0x8B, 0x87, 0x84, 0x01, 0x00, 0x00}, [](patch::Emitter& e, uintptr_t back) {
+                        e.bytes({0x80, 0xBF, 0x38, 0x01, 0x00, 0x00, 0x01}); // cmp byte [rdi+138h],1
+                        size_t toOrig = e.jcc(0x75);                          // jne orig
+                        e.bytes({0x50});                                      // push rax
+                        e.ripRel({0x8B, 0x05}, g_dragAmount);                 // mov eax,[amount]
+                        e.bytes({0x89, 0x87, 0x84, 0x01, 0x00, 0x00});        // mov [rdi+184h],eax
+                        e.bytes({0x58});                                      // pop rax
+                        e.bind(toOrig);
+                        e.bytes({0x8B, 0x87, 0x84, 0x01, 0x00, 0x00});        // mov eax,[rdi+184h]
+                        e.jmpAbs(back);
+                    });
+}
+
+// --- STATS ------------------------------------------------------------------------------------
+// Attributes are ECS components; the damage code gets the attacker's components and compares
+// nothing player-specific. Player capture: the NetworkPlayerAttributes builder (fragment
+// 0x14027cc24, ECS query over players only) holds the current player's component pointers in
+// frame slots; store them (last processed player wins). Each stat cave compares its component
+// pointer with the captured one. Aangewezen: damage code and builder point at the same live
+// components (not provable statically).
+struct PlayerComps {
+    uintptr_t crit, critDmg, melee, ranged, magic, comfort;
+};
+Hook g_statCapture;
+PlayerComps* g_pc = nullptr;
+
+void prepareStatCapture()
+{
+    g_pc = static_cast<PlayerComps*>(take(sizeof(PlayerComps), 8));
+    *g_pc = {};
+    // lea rcx,[rbp+260h] (first arg of the critChance read); rcx free, flags dead.
+    if (caveHook(g_statCapture, "Player Stat Capture",
+                 find("stat_capture", "44 8B 0D ?? ?? ?? ?? 48 8D 8D 60 02 00 00 4C 8B 85 F0 00 00 00 48 8B 55 A0 E8", 7),
+                 {0x48, 0x8D, 0x8D, 0x60, 0x02, 0x00, 0x00}, [](patch::Emitter& e, uintptr_t back) {
+                     e.bytes({0x48, 0x8B, 0x4D, 0xA0}).ripRel({0x48, 0x89, 0x0D}, &g_pc->crit);    // [rbp-60h] CritChance
+                     e.bytes({0x48, 0x8B, 0x4D, 0xA8}).ripRel({0x48, 0x89, 0x0D}, &g_pc->critDmg); // [rbp-58h] CritDamageMod
+                     e.bytes({0x48, 0x8B, 0x4D, 0x58}).ripRel({0x48, 0x89, 0x0D}, &g_pc->melee);   // [rbp+58h] MeleeDamageMod
+                     e.bytes({0x48, 0x8B, 0x4D, 0x78}).ripRel({0x48, 0x89, 0x0D}, &g_pc->ranged);  // [rbp+78h] RangedDamageMod
+                     e.bytes({0x48, 0x8B, 0x4D, 0x38}).ripRel({0x48, 0x89, 0x0D}, &g_pc->magic);   // [rbp+38h] MagicDamageMod
+                     e.bytes({0x48, 0x8B, 0x4D, 0x90}).ripRel({0x48, 0x89, 0x0D}, &g_pc->comfort); // [rbp-70h] Comfort
+                     e.bytes({0x48, 0x8D, 0x8D, 0x60, 0x02, 0x00, 0x00});                          // lea rcx,[rbp+260h]
+                     e.jmpAbs(back);
+                 }))
+        apply(g_statCapture, true);
+}
+
+// Critical chance: right after the crit-total call (xmm0 = total chance 0..1, the roll compares a
+// random 0..1 against it). [rbp+158h] = attacker CritChance component. rax free, flags dead.
+float* g_critChance = nullptr;
+
+bool prepareCritChance(Cheat& c)
+{
+    Hook& h = newHook();
+    c.hooks = {&h};
+    g_critChance = dataF(c.info.def / 100.0f);
+    c.onValue = [](Cheat& self) { *g_critChance = self.cur / 100.0f; };
+    return caveHook(h, "Critical Chance", find("crit_chance", "E8 ?? ?? ?? ?? 48 8B 85 B0 01 00 00 44 0F 28 D8 F3 0F 11 44 24 54", 5),
+                    {0x48, 0x8B, 0x85, 0xB0, 0x01, 0x00, 0x00}, [](patch::Emitter& e, uintptr_t back) {
+                        e.bytes({0x48, 0x8B, 0x85, 0x58, 0x01, 0x00, 0x00}); // mov rax,[rbp+158h]
+                        e.ripRel({0x48, 0x3B, 0x05}, &g_pc->crit);           // cmp rax,[pCrit]
+                        size_t toOrig = e.jcc(0x75);                         // jne orig
+                        e.ripRel({0xF3, 0x0F, 0x10, 0x05}, g_critChance);    // movss xmm0,[chance]
+                        e.bind(toOrig);
+                        e.bytes({0x48, 0x8B, 0x85, 0xB0, 0x01, 0x00, 0x00}); // mov rax,[rbp+1B0h]
+                        e.jmpAbs(back);
+                    });
+}
+
+// Critical damage: xmm13 = crit damage multiplier (damage += (m-1)*base on a crit), merge point
+// before cmp byte [rbp+718h],0 ; jne. [rbp+1B0h] = attacker CritDamageMod. The cmp runs last.
+float* g_critDamage = nullptr;
+
+bool prepareCritDamage(Cheat& c)
+{
+    Hook& h = newHook();
+    c.hooks = {&h};
+    g_critDamage = dataF(1.0f);
+    c.onValue = [](Cheat& self) { *g_critDamage = self.cur; };
+    return caveHook(h, "Critical Damage", find("crit_damage", "44 0F 28 EE 80 BD 18 07 00 00 00 75 18", 4),
+                    {0x80, 0xBD, 0x18, 0x07, 0x00, 0x00, 0x00}, [](patch::Emitter& e, uintptr_t back) {
+                        e.bytes({0x48, 0x8B, 0x85, 0xB0, 0x01, 0x00, 0x00});   // mov rax,[rbp+1B0h]
+                        e.ripRel({0x48, 0x3B, 0x05}, &g_pc->critDmg);          // cmp rax,[pCritDmg]
+                        size_t toOrig = e.jcc(0x75);                           // jne orig
+                        e.ripRel({0xF3, 0x44, 0x0F, 0x59, 0x2D}, g_critDamage); // mulss xmm13,[factor]
+                        e.bind(toOrig);
+                        e.bytes({0x80, 0xBD, 0x18, 0x07, 0x00, 0x00, 0x00});   // cmp byte [rbp+718h],0
+                        e.jmpAbs(back);
+                    });
+}
+
+// Damage by type: each type function reads its root mod with movss xmm7,[rcx+rdx*4]; rbx = the
+// attacker's type-mod component. Multiply xmm7 for the player. Flags dead.
+bool prepareTypeDamage(Cheat& c, const char* name, const char* aobName, const char* pattern, uintptr_t* pComp)
+{
+    Hook& h = newHook();
+    c.hooks = {&h};
+    c.value = dataF(1.0f); // slider value lives in our page
+    static float* factor[3];
+    static uintptr_t* comp[3];
+    static int n = 0;
+    if (n >= 3)
+        return false;
+    int k = n++;
+    factor[k] = c.value;
+    comp[k] = pComp;
+    auto body = [k](patch::Emitter& e, uintptr_t back) {
+        e.bytes({0xF3, 0x0F, 0x10, 0x3C, 0x91});           // movss xmm7,[rcx+rdx*4]
+        e.ripRel({0x48, 0x3B, 0x1D}, comp[k]);             // cmp rbx,[pType]
+        size_t toDone = e.jcc(0x75);                       // jne done
+        e.ripRel({0xF3, 0x0F, 0x59, 0x3D}, factor[k]);     // mulss xmm7,[factor]
+        e.bind(toDone);
+        e.jmpAbs(back);
+    };
+    return caveHook(h, name, find(aobName, pattern, 0x2F), {0xF3, 0x0F, 0x10, 0x3C, 0x91}, body);
+}
+
+// Comfort: comfort query fn 0x140255d80 writes the summed comfort level:
+// add rcx,rbx ; mov [rcx+rdx*4],r14d. rbx = Comfort component; eax free; flags dead.
+// Applies at the next comfort refresh; network field is a byte (keep <= 255).
+uint32_t* g_comfort = nullptr;
+
+bool prepareComfort(Cheat& c)
+{
+    Hook& h = newHook();
+    c.hooks = {&h};
+    g_comfort = static_cast<uint32_t*>(take(4, 4));
+    *g_comfort = uint32_t(c.info.def);
+    c.onValue = [](Cheat& self) { *g_comfort = uint32_t(self.cur + 0.5f); };
+    return caveHook(h, "Max Comfort", find("comfort", "48 03 CB 44 89 34 91 48 8D 8D 60 01 00 00 8B 13"),
+                    {0x48, 0x03, 0xCB, 0x44, 0x89, 0x34, 0x91}, [](patch::Emitter& e, uintptr_t back) {
+                        e.bytes({0x48, 0x03, 0xCB});                   // add rcx,rbx
+                        e.ripRel({0x48, 0x3B, 0x1D}, &g_pc->comfort);  // cmp rbx,[pComfort]
+                        size_t toOrig = e.jcc(0x75);                   // jne orig
+                        e.ripRel({0x8B, 0x05}, g_comfort);             // mov eax,[comfort]
+                        e.bytes({0x89, 0x04, 0x91});                   // mov [rcx+rdx*4],eax
+                        e.jmpAbs(back);
+                        e.bind(toOrig);
+                        e.bytes({0x44, 0x89, 0x34, 0x91});             // mov [rcx+rdx*4],r14d
+                        e.jmpAbs(back);
+                    });
+}
+
+// --- ENEMIES / GAME SPEED -----------------------------------------------------------------------
+// Dumb Enemies: every enemy state change runs through sub_140370e10. With bl = 6 (Combat) it tests
+// the enemy's Combat feature: test dword [r9+4BCh],1000h. Replace the test's first 2 bytes with
+// jmp short 0x140370EC2 (xor al,al ; epilogue) = the change to Combat is refused. Not target
+// aware: enemies also leave tamed animals/NPCs alone; enemies already in Combat stay until they
+// leave it. Second hook: awareness gain sub_14036d590 gets xmm1 = 0 (no "?"/"!" build-up).
+bool prepareDumbEnemies(Cheat& c)
+{
+    Hook& a = newHook();
+    Hook& b = newHook();
+    c.hooks = {&a, &b};
+    bool ok = inPlace(a, "Dumb Enemies (combat gate)",
+                      find("dumb_enemies", "80 FB 06 75 3B 41 F7 81 BC 04 00 00 00 10 00 00", 5),
+                      {0x41, 0xF7, 0x81, 0xBC, 0x04, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00},
+                      {0xEB, 0x94, 0x81, 0xBC, 0x04, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00});
+    return caveHook(b, "Dumb Enemies (awareness)",
+                    find("enemy_awareness", "48 8B 51 48 4C 8B C9 F7 82 BC 04 00 00 00 00 00 02"),
+                    {0x48, 0x8B, 0x51, 0x48, 0x4C, 0x8B, 0xC9}, [](patch::Emitter& e, uintptr_t back) {
+                        e.bytes({0x0F, 0x57, 0xC9});                    // xorps xmm1,xmm1 (gain = 0)
+                        e.bytes({0x48, 0x8B, 0x51, 0x48});              // mov rdx,[rcx+48h]
+                        e.bytes({0x4C, 0x8B, 0xC9});                    // mov r9,rcx
+                        e.jmpAbs(back);
+                    }) && ok;
+}
+
+// Game Speed: the simulation runs fixed 60 Hz steps; two schedulers (host sub_1409dc780, client
+// sub_1409dc1a0) get "now" in ns and decide how many steps to run. Feed both a virtual clock:
+// offset += (now - last) * (speed - 1); now += offset. Each site has its own last/offset.
+// Once installed the caves stay in (removing them would make "now" jump); off = speed 1.0.
+// rax/r10/r11 are free right after the prologue; flags are not used after the site.
+uint64_t* g_speedMul = nullptr; // 16.16 fixed point, 65536 = 1.0x
+struct SpeedState {
+    int64_t last;
+    int64_t offset;
+};
+
+template <uint8_t MovLastNow2, uint8_t MovRaxNow1, uint8_t MovRaxNow2, uint8_t AddNow1, uint8_t AddNow2>
+void emitVirtualClock(patch::Emitter& e, SpeedState* s, uint8_t movLastPrefix)
+{
+    e.ripRel({0x4C, 0x8B, 0x15}, &s->last);                      // mov r10,[last]
+    e.ripRel({movLastPrefix, 0x89, MovLastNow2}, &s->last);     // mov [last],now
+    e.bytes({0x4D, 0x85, 0xD2});                                 // test r10,r10
+    size_t toApply = e.jcc(0x74);                                // jz apply (first call)
+    e.bytes({MovRaxNow1, 0x8B, MovRaxNow2});                     // mov rax,now
+    e.bytes({0x49, 0x2B, 0xC2});                                 // sub rax,r10
+    e.ripRel({0x4C, 0x8B, 0x1D}, g_speedMul);                    // mov r11,[mul]
+    e.bytes({0x49, 0x81, 0xEB}).imm32(65536);                    // sub r11,10000h
+    e.bytes({0x49, 0x0F, 0xAF, 0xC3});                           // imul rax,r11
+    e.bytes({0x48, 0xC1, 0xF8, 0x10});                           // sar rax,16
+    e.ripRel({0x48, 0x01, 0x05}, &s->offset);                    // add [offset],rax
+    e.bind(toApply);
+    e.ripRel({AddNow1, 0x03, AddNow2}, &s->offset);              // add now,[offset]
+}
+
+bool prepareGameSpeed(Cheat& c)
+{
+    Hook& a = newHook();
+    Hook& b = newHook();
+    c.hooks = {&a, &b};
+    g_speedMul = reinterpret_cast<uint64_t*>(dataPtr());
+    *g_speedMul = 65536;
+    static SpeedState* host;
+    static SpeedState* client;
+    host = static_cast<SpeedState*>(take(sizeof(SpeedState), 8));
+    client = static_cast<SpeedState*>(take(sizeof(SpeedState), 8));
+    *host = {};
+    *client = {};
+    c.onValue = [](Cheat& self) { *g_speedMul = uint64_t(self.cur * 65536.0f + 0.5f); };
+    c.customApply = [](Cheat& self, bool on) {
+        *g_speedMul = on ? uint64_t(self.cur * 65536.0f + 0.5f) : 65536;
+        if (on)
+            return applyAll(self, true); // stays installed afterwards
+        return false;
+    };
+    // host: now = rdx. Original: mov rbx,rdx ; mov byte [rcx+1],0
+    bool ok = caveHook(a, "Game Speed (host)", find("speed_host", "48 8B DA C6 41 01 00 48 8B F1 E8"),
+                       {0x48, 0x8B, 0xDA, 0xC6, 0x41, 0x01, 0x00}, [](patch::Emitter& e, uintptr_t back) {
+                           emitVirtualClock<0x15, 0x48, 0xC2, 0x48, 0x15>(e, host, 0x48); // rdx
+                           e.bytes({0x48, 0x8B, 0xDA});                // mov rbx,rdx
+                           e.bytes({0xC6, 0x41, 0x01, 0x00});          // mov byte [rcx+1],0
+                           e.jmpAbs(back);
+                       });
+    // client: now = r8. Original: mov rbx,r8 ; mov r14,rdx
+    return caveHook(b, "Game Speed (client)", find("speed_client", "C6 42 01 00 48 8B CA 49 8B D8 4C 8B F2 E8", 7),
+                    {0x49, 0x8B, 0xD8, 0x4C, 0x8B, 0xF2}, [](patch::Emitter& e, uintptr_t back) {
+                        emitVirtualClock<0x05, 0x49, 0xC0, 0x4C, 0x05>(e, client, 0x4C); // r8
+                        e.bytes({0x49, 0x8B, 0xD8});                   // mov rbx,r8
+                        e.bytes({0x4C, 0x8B, 0xF2});                   // mov r14,rdx
+                        e.jmpAbs(back);
+                    }) && ok;
+}
+
+// --- TELEPORT: waypoint + location slots ------------------------------------------------------
+// Client input builder fn 0x1403B4200 copies the local player's map waypoint (24 bytes, three
+// int64 32.32, y = up) from [rdi] into its input block; only local-player events reach the site.
+// Site: movzx eax,byte [r12] (enable) ; mov [r14+250h],al. rax is free.
+Hook g_wpHook;
+int64_t* g_wpPos = nullptr;
+uint8_t* g_wpOn = nullptr;
+uint32_t* g_wpCount = nullptr;
+
+void prepareWaypoint()
+{
+    g_wpPos = static_cast<int64_t*>(take(24, 8));
+    g_wpOn = dataB();
+    g_wpCount = static_cast<uint32_t*>(take(4, 4));
+    *g_wpCount = 0;
+    if (caveHook(g_wpHook, "Waypoint Capture", find("waypoint", "41 0F B6 04 24 41 88 86 50 02 00 00"),
+                 {0x41, 0x0F, 0xB6, 0x04, 0x24, 0x41, 0x88, 0x86, 0x50, 0x02, 0x00, 0x00},
+                 [](patch::Emitter& e, uintptr_t back) {
+                     e.bytes({0x48, 0x8B, 0x07}).ripRel({0x48, 0x89, 0x05}, g_wpPos);            // x
+                     e.bytes({0x48, 0x8B, 0x47, 0x08}).ripRel({0x48, 0x89, 0x05}, g_wpPos + 1);  // y
+                     e.bytes({0x48, 0x8B, 0x47, 0x10}).ripRel({0x48, 0x89, 0x05}, g_wpPos + 2);  // z
+                     e.bytes({0x41, 0x0F, 0xB6, 0x04, 0x24}).ripRel({0x88, 0x05}, g_wpOn);       // enable
+                     e.ripRel({0xF0, 0xFF, 0x05}, g_wpCount);                                     // lock inc [count]
+                     e.bytes({0x41, 0x0F, 0xB6, 0x04, 0x24});                                     // movzx eax,byte [r12]
+                     e.bytes({0x41, 0x88, 0x86, 0x50, 0x02, 0x00, 0x00});                         // mov [r14+250h],al
+                     e.jmpAbs(back);
+                 }))
+        apply(g_wpHook, true);
+}
+
+constexpr int kSlots = 4;
+int64_t g_slots[kSlots][3] = {};
+bool g_slotSet[kSlots] = {};
+bool g_slotsLoaded = false;
+
+std::wstring slotsFile()
+{
+    wchar_t buf[MAX_PATH] = {};
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+    return n ? std::wstring(buf) + L"\\EnshroudedMenu\\locations.txt" : std::wstring();
+}
+
+void loadSlots()
+{
+    g_slotsLoaded = true;
+    std::wstring f = slotsFile();
+    FILE* fp = f.empty() ? nullptr : _wfopen(f.c_str(), L"r");
+    if (!fp)
+        return;
+    int i;
+    long long x, y, z;
+    while (fscanf(fp, "%d %lld %lld %lld", &i, &x, &y, &z) == 4)
+        if (i >= 0 && i < kSlots) {
+            g_slots[i][0] = x, g_slots[i][1] = y, g_slots[i][2] = z;
+            g_slotSet[i] = true;
+        }
+    fclose(fp);
+}
+
+void saveSlots()
+{
+    std::wstring f = slotsFile();
+    FILE* fp = f.empty() ? nullptr : _wfopen(f.c_str(), L"w");
+    if (!fp)
+        return;
+    for (int i = 0; i < kSlots; ++i)
+        if (g_slotSet[i])
+            fprintf(fp, "%d %lld %lld %lld\n", i, (long long)g_slots[i][0], (long long)g_slots[i][1],
+                    (long long)g_slots[i][2]);
+    fclose(fp);
+}
+
 // Position capture: mov rax,[rdx+8] ; sub rax,[rcx+8] in a distance function. rdx is captured
 // only when it looks like the player movement component (run speed 5.0 at +2958h). The position
 // is three int64 32.32 fixed-point values at +0/+8/+10h; the high dwords are the integer part.
@@ -1004,6 +1620,31 @@ void buildRegistry()
     add(toggle("Player", "ENVIRONMENT", "Infinite Frost"), prepareFrost);
     add(toggle("Player", "ENVIRONMENT", "Infinite Shroud Timer"), prepareShroud);
 
+    add(toggleSlider("Player", "COMBAT", "Critical Chance", 0.0f, 100.0f, 100.0f, 5.0f, "%.0f %%"), prepareCritChance);
+    add(slider("Player", "COMBAT", "Critical Damage", 1.0f, 10.0f, 1.0f, 0.25f, "%.2fx"), prepareCritDamage);
+    add(slider("Player", "COMBAT", "Melee Damage", 1.0f, 20.0f, 1.0f, 0.5f, "%.1fx"), [](Cheat& c) {
+        return prepareTypeDamage(c, "Melee Damage", "melee_dmg", "BA 58 F3 10 69 E8", &g_pc->melee);
+    });
+    add(slider("Player", "COMBAT", "Ranged Damage", 1.0f, 20.0f, 1.0f, 0.5f, "%.1fx"), [](Cheat& c) {
+        return prepareTypeDamage(c, "Ranged Damage", "ranged_dmg", "BA 2F D4 70 21 E8", &g_pc->ranged);
+    });
+    add(slider("Player", "COMBAT", "Magic Damage", 1.0f, 20.0f, 1.0f, 0.5f, "%.1fx"), [](Cheat& c) {
+        return prepareTypeDamage(c, "Magic Damage", "magic_dmg", "BA E3 02 2B 22 E8", &g_pc->magic);
+    });
+    add(toggleSlider("Player", "COMFORT", "Max Comfort", 1.0f, 255.0f, 60.0f, 1.0f, "%.0f"), prepareComfort);
+
+    add(slider("Player", "PROGRESSION", "XP Multiplier", 1.0f, 20.0f, 1.0f, 0.5f, "%.1fx"), prepareXpMultiplier);
+    add(toggleSlider("Player", "PROGRESSION", "Grant XP", 100.0f, 100000.0f, 1000.0f, 100.0f, "%.0f XP"),
+        [](Cheat& c) {
+            c.customApply = [](Cheat& self, bool on) {
+                if (on)
+                    grantXp(uint32_t(self.cur + 0.5f));
+                return false; // button: snaps back off
+            };
+            return true;
+        });
+    add(slider("Player", "PROGRESSION", "Bonus Skill Points", 0.0f, 300.0f, 0.0f, 5.0f, "%.0f"), prepareSkillPoints);
+
     add(slider("Move", "SPEED", "Run Speed", 1.0f, 3.0f, 1.0f, 0.1f, "%.1fx"), prepareRunSpeed);
     add(slider("Move", "SPEED", "High Jump", 1.0f, 5.0f, 1.0f, 0.1f, "%.1fx"), prepareHighJump);
     add(slider("Move", "SPEED", "Gravity", 0.0f, 25.0f, 25.0f, 0.5f, "%.1f"), prepareGravity);
@@ -1016,8 +1657,32 @@ void buildRegistry()
     add(toggle("Move", "ABILITIES", "Climb Any Slope"), prepareClimb);
     add(toggle("Move", "ABILITIES", "Glider Freedom"), prepareGlider);
 
-    add(toggle("World", "TIME", "Always Day"), prepareAlwaysDay);
-    add(soon("World", "TIME", "Freeze Time"), nullptr);
+    add(toggle("World", "TIME", "Always Day"), [](Cheat& c) {
+        bool ok = prepareClock(); // creates g_clock
+        c.hooks = {g_clock};
+        c.customApply = [](Cheat&, bool on) { return applyClockFlag(g_dayFlag, on); };
+        return ok;
+    });
+    add(toggle("World", "TIME", "Freeze Time"), [](Cheat& c) {
+        bool ok = prepareClock();
+        c.hooks = {g_clock};
+        c.customApply = [](Cheat&, bool on) { return applyClockFlag(g_freezeFlag, on); };
+        return ok;
+    });
+    // Pins the clock's hour (high dword of the 32.32 time, hour*1000) every update. With Always Day
+    // also on, this hour wins.
+    add(toggleSlider("World", "TIME", "Time of Day", 0.0f, 23.5f, 12.0f, 0.5f, "%.1f h"), [](Cheat& c) {
+        bool ok = prepareClock();
+        c.hooks = {g_clock};
+        c.customApply = [](Cheat& self, bool on) {
+            *g_hourVal = uint32_t(self.cur * 1000.0f + 0.5f);
+            return applyClockFlag(g_hourFlag, on);
+        };
+        c.onValue = [](Cheat& self) { *g_hourVal = uint32_t(self.cur * 1000.0f + 0.5f); };
+        return ok;
+    });
+    add(slider("World", "TIME", "Game Speed", 0.25f, 4.0f, 1.0f, 0.25f, "%.2fx"), prepareGameSpeed);
+    add(toggle("World", "ENEMIES", "Dumb Enemies"), prepareDumbEnemies);
     add(toggle("World", "WATER", "Transparent Water"), prepareTransparentWater);
     add(toggle("World", "WATER", "Invisible Water"), prepareInvisibleWater);
     add(toggleSlider("World", "WATER", "Water Glow", 0.0f, 50.0f, 25.0f, 0.5f, "%.1f"), prepareWaterGlow);
@@ -1031,15 +1696,33 @@ void buildRegistry()
         [](Cheat& c) { return prepareBuildFlag(c, "Build in Crypts", "crypt_area", "83 0F 10 EB * 0F 2F D5", 0x10); });
     add(toggle("Build", "BUILDING", "Altar From Any Distance"), prepareAltarFar);
     add(slider("Build", "BUILDING", "Build Range", 3.0f, 32.0f, 3.0f, 1.0f, "%.0f"), prepareBuildRange);
+    add(slider("Build", "BUILDING", "Build Area Size", 1.0f, 5.0f, 1.0f, 0.25f, "%.2fx"), prepareBuildArea);
     add(toggleSlider("Build", "BUILDING", "Block Material", 0.0f, 255.0f, 167.0f, 1.0f, "id %.0f"), prepareBlockId);
     add(toggle("Build", "CRAFTING", "Free Crafting"), prepareFreeCrafting);
     add(toggle("Build", "CRAFTING", "No Durability Loss"), prepareDurability);
     add(toggleSlider("Build", "CRAFTING", "Max Stack Size", 10.0f, 9990.0f, 999.0f, 10.0f, "%.0f"), prepareStackSize);
+    add(toggleSlider("Build", "INVENTORY", "Dragged Item Amount", 1.0f, 9999.0f, 100.0f, 1.0f, "%.0f"),
+        prepareDragAmount);
 
     add(toggle("Camera", "CAMERA", "First Person"), prepareFirstPerson);
     add(toggle("Camera", "CAMERA", "Stable Camera Distance"), prepareStableCamera);
     add(toggleSlider("Camera", "CAMERA", "Camera Distance", 0.0f, 20.0f, 4.0f, 0.5f, "%.1f"), prepareCameraDistance);
     add(toggle("Camera", "CAMERA", "Center Camera"), prepareCenterCamera);
+
+    // E-Menu's own HDR brightness. Off = Windows SDR white level of the game's monitor (what
+    // Windows uses for SDR content in HDR); on = this value. No game hook.
+    add(toggleSlider("Camera", "DISPLAY", "Menu Brightness (HDR)", 80.0f, 480.0f, 200.0f, 10.0f, "%.0f nits"),
+        [](Cheat& c) {
+            c.customApply = [](Cheat& self, bool on) {
+                overlay::setPaperWhiteOverride(on ? self.cur : 0.0f);
+                return on;
+            };
+            c.onValue = [](Cheat& self) {
+                if (self.on)
+                    overlay::setPaperWhiteOverride(self.cur);
+            };
+            return true;
+        });
 }
 
 Cheat* at(int i)
@@ -1069,6 +1752,7 @@ void init()
     buildRegistry();
     if (!g_page)
         return;
+    prepareStatCapture(); // before the stat cheats: their caves address g_pc
     for (Cheat& c : g_cheats) {
         if (c.prepare)
             c.ready = c.prepare(c);
@@ -1076,6 +1760,8 @@ void init()
             *c.value = c.cur;
     }
     prepareCoordinates();
+    prepareXpCapture();
+    prepareWaypoint();
     LOG("cheats: %d registered, %d bytes of cave memory used", int(g_cheats.size()), int(g_used));
 }
 
@@ -1174,6 +1860,62 @@ bool teleportToSaved()
     return ok;
 }
 
+bool hasWaypoint()
+{
+    return g_wpCount && *g_wpCount && g_wpOn && *g_wpOn;
+}
+
+// Map waypoint: same x/z, height = max(waypoint y, current y) + 50 m (the map may give no real
+// height). Use with No Fall Damage or Safe Fall Height.
+bool teleportToWaypoint()
+{
+    if (!hasWaypoint() || !g_coordPtr || !*g_coordPtr)
+        return false;
+    int64_t cur[3], wp[3];
+    if (!safeRead(reinterpret_cast<const void*>(*g_coordPtr), cur, sizeof(cur)) || !safeRead(g_wpPos, wp, sizeof(wp)))
+        return false;
+    int64_t target[3] = {wp[0], (wp[1] > cur[1] ? wp[1] : cur[1]) + (int64_t(50) << 32), wp[2]};
+    bool ok = safeWrite(reinterpret_cast<void*>(*g_coordPtr), target, sizeof(target));
+    LOG("teleport to waypoint %d %d %d: %s", int(target[0] >> 32), int(target[1] >> 32), int(target[2] >> 32),
+        ok ? "ok" : "failed");
+    return ok;
+}
+
+int locationSlots()
+{
+    return kSlots;
+}
+
+bool hasLocation(int i)
+{
+    if (!g_slotsLoaded)
+        loadSlots();
+    return i >= 0 && i < kSlots && g_slotSet[i];
+}
+
+void saveLocation(int i)
+{
+    if (i < 0 || i >= kSlots || !g_coordPtr || !*g_coordPtr)
+        return;
+    if (!g_slotsLoaded)
+        loadSlots();
+    if (safeRead(reinterpret_cast<const void*>(*g_coordPtr), g_slots[i], sizeof(g_slots[i]))) {
+        g_slotSet[i] = true;
+        saveSlots();
+        LOG("location %d saved: %d %d %d", i + 1, int(g_slots[i][0] >> 32), int(g_slots[i][1] >> 32),
+            int(g_slots[i][2] >> 32));
+    }
+}
+
+bool teleportToLocation(int i)
+{
+    if (!hasLocation(i) || !g_coordPtr || !*g_coordPtr)
+        return false;
+    bool ok = safeWrite(reinterpret_cast<void*>(*g_coordPtr), g_slots[i], sizeof(g_slots[i]));
+    LOG("teleport to location %d: %s", i + 1, ok ? "ok" : "failed");
+    return ok;
+}
+
 void nudgeUp(int units)
 {
     if (!g_coordPtr || !*g_coordPtr)
@@ -1189,6 +1931,7 @@ void nudgeUp(int units)
 void tick()
 {
     fallTick();
+    areaTick();
 }
 
 void debugTick()

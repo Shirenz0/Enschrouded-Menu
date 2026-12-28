@@ -46,11 +46,11 @@ E-Menu is a Vulkan implicit layer that adds a glass style overlay menu to Enshro
 
 | Tab | Options |
 |---|---|
-| **Player** | God Mode, One-Hit Kill, Infinite Stamina, Infinite Mana, No Fall Damage, Safe Fall Height, Infinite Oxygen, Infinite Frost, Infinite Shroud Timer |
-| **Move** | Run Speed, High Jump, Gravity, Fall Speed, Infinite Jumps, Fly (Build Mode), Fly (Look Direction), Walk Under Water, Swim in Air, Climb Any Slope, Glider Freedom, Teleport (save, return, up, down) |
-| **World** | Always Day, Transparent Water, Invisible Water, Water Glow |
-| **Build** | Build Outside Altar, Build in Shroud, Build in Crypts, Altar From Any Distance, Build Range, Block Material, Free Crafting, No Durability Loss, Max Stack Size |
-| **Camera** | First Person, Stable Camera Distance, Camera Distance, Center Camera |
+| **Player** | God Mode, One-Hit Kill, Infinite Stamina, Infinite Mana, No Fall Damage, Safe Fall Height, Infinite Oxygen, Infinite Frost, Infinite Shroud Timer, Critical Chance, Critical Damage, Melee / Ranged / Magic Damage, Max Comfort, XP Multiplier, Grant XP, Bonus Skill Points |
+| **Move** | Run Speed, High Jump, Gravity, Fall Speed, Infinite Jumps, Fly (Build Mode), Fly (Look Direction), Walk Under Water, Swim in Air, Climb Any Slope, Glider Freedom, Teleport (save, return, up, down, map waypoint, 4 location slots) |
+| **World** | Always Day, Freeze Time, Time of Day, Game Speed, Dumb Enemies, Transparent Water, Invisible Water, Water Glow |
+| **Build** | Build Outside Altar, Build in Shroud, Build in Crypts, Altar From Any Distance, Build Range, Build Area Size, Block Material, Free Crafting, No Durability Loss, Max Stack Size, Dragged Item Amount |
+| **Camera** | First Person, Stable Camera Distance, Camera Distance, Center Camera, Menu Brightness (HDR) |
 | **Mods** | Toggle for a Skill Tree data mod (applies after a restart) |
 
 Sliders return to their default value to switch an option off. Toggles with a value (Water Glow, Camera Distance, Block Material, Max Stack Size, Safe Fall Height, Fly) show their slider once switched on.
@@ -78,6 +78,13 @@ An orange bar on the left of a row means the option is active. The header shows 
 | **Infinite Oxygen** | Your breath under water never runs out. | Toggle. |
 | **Infinite Frost** | The cold timer never runs out, so you do not freeze in cold areas. | Toggle. |
 | **Infinite Shroud Timer** | The Shroud timer is held at 300 and never counts down, so you can stay in the Shroud indefinitely. | Toggle. |
+| **Critical Chance** | Sets your chance to land a critical hit, for melee, ranged and magic. 100 % means every hit is a critical hit. | Toggle, then set 0 to 100 % (default 100 %). |
+| **Critical Damage** | Multiplies the extra damage of your critical hits. | Slider 1.0x to 10.0x (1.0x = off). |
+| **Melee / Ranged / Magic Damage** | Multiplies your damage of that type. | Sliders 1.0x to 20.0x (1.0x = off). |
+| **Max Comfort** | Sets your comfort level, which decides how long the Rested buff lasts. | Toggle, then set 1 to 255 (default 60). Applies at the next comfort update, for example when you rest. |
+| **XP Multiplier** | Multiplies all experience you earn. | Slider 1.0x to 20.0x (1.0x = off). |
+| **Grant XP** | Adds experience right away; levels up through the game's own level-up. | Set the amount (100 to 100000), then click the toggle. It switches itself back off. |
+| **Bonus Skill Points** | Adds extra skill points to your total. | Slider 0 to 300 (0 = off). |
 
 ### Move
 
@@ -95,13 +102,18 @@ An orange bar on the left of a row means the option is active. The header shows 
 | **Climb Any Slope** | Raises the game's slope limits (45 / 55 / 65 degrees) to almost 90 degrees, so you can walk up near-vertical terrain. | Toggle. Switching it off restores the original limits. |
 | **Glider Freedom** | Lifts the glider's pitch limits so you can point it upward and climb, and changes how fast it turns. | Toggle, then open the glider. |
 | **Teleport** | Shows your current position (X, Y, Z). **Save** stores it, **Teleport** takes you back to the saved spot, **Up 5** / **Down 5** move you 5 units up or down. | Buttons. The position appears once you have moved a little after loading in. |
+| **To Waypoint** | Teleports you to the waypoint you set on the map. You arrive 50 m above it. | Set a waypoint on the map (after the menu loaded), then press the button. Turn on No Fall Damage first. |
+| **Location slots** | Four saved spots. **Set N** stores where you stand, **Go N** takes you there. The spots are kept between sessions. | Buttons. |
 
 ### World
 
 | Option | What it does | How to use |
 |---|---|---|
 | **Always Day** | Holds the world clock at 12:00 midday. | Toggle. The clock continues when switched off. |
-| **Freeze Time** | Not available yet; shown as `SOON`. | |
+| **Freeze Time** | Stops the world clock at the moment you switch it on. | Toggle. When switched off, the clock jumps to the real time and runs on. |
+| **Time of Day** | Holds the world clock at the hour you choose. Wins over Always Day. | Toggle, then set 0 to 23.5 h (default 12 h). |
+| **Game Speed** | Speeds up or slows down the game world (enemies, physics, animations, crafting and plant timers, day and night). Menus and sound are not affected. | Slider 0.25x to 4.0x (1.0x = normal). Only in your own world. |
+| **Dumb Enemies** | Enemies no longer switch to combat and do not build up awareness of you. Enemies that are already fighting keep fighting until they give up. | Toggle. Also stops enemies from attacking your tamed animals and NPCs. |
 | **Transparent Water** | Makes water see-through. | Toggle. |
 | **Invisible Water** | Water is not drawn at all; you still swim in it. | Toggle. |
 | **Water Glow** | Sets how strongly water glows. | Toggle, then set 0 to 50 (default 25). |
@@ -115,10 +127,12 @@ An orange bar on the left of a row means the option is active. The header shows 
 | **Build in Crypts** | You can build inside crypts and other closed areas. | Toggle. |
 | **Altar From Any Distance** | The game treats you as standing in range of a Flame Altar wherever you are. | Toggle. |
 | **Build Range** | How far away from you build parts can be placed. | Slider 3 to 32 (3 = game default, off). |
+| **Build Area Size** | Makes the build and dig area of your tool larger for every size step except the smallest. | Slider 1.0x to 5.0x (1.0x = off, the original sizes come back). |
 | **Block Material** | Every block you place uses the chosen material, whatever is selected in the build menu. The value is the game's internal material id. | Toggle, then pick an id from 0 to 255 (default 167). |
 | **Free Crafting** | Recipes cost no materials. | Toggle. |
 | **No Durability Loss** | Weapons and tools no longer wear down. Repairing still works. | Toggle. |
 | **Max Stack Size** | Raises how many items fit in one stack. Only items that already stack are affected; single items stay single. | Toggle, then set 10 to 9990 (default 999). |
+| **Dragged Item Amount** | Sets how many items a stack has while you drag it in the inventory. | Toggle, then set 1 to 9999 (default 100), then drag a stack. |
 
 ### Camera
 
@@ -128,6 +142,7 @@ An orange bar on the left of a row means the option is active. The header shows 
 | **Stable Camera Distance** | Stops the game from rescaling the camera distance on its own. | Toggle. |
 | **Camera Distance** | Sets how far the camera sits behind your character. | Toggle, then set 0 to 20 (default 4). |
 | **Center Camera** | Removes the over-the-shoulder offset, so the camera sits straight behind your character. | Toggle. |
+| **Menu Brightness (HDR)** | Brightness of the menu itself on an HDR screen. Off uses the Windows brightness for SDR content of your monitor. | Toggle, then set 80 to 480 nits (default 200). |
 
 ### Mods: Skill Tree Mod
 

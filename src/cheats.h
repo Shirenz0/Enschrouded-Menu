@@ -45,6 +45,15 @@ void savePosition();
 bool teleportToSaved();
 void nudgeUp(int units);
 
+// Map waypoint (captured when the player sets one after the menu loaded).
+bool hasWaypoint();
+bool teleportToWaypoint();
+// Location slots, saved in %LOCALAPPDATA%\EnshroudedMenu\locations.txt.
+int locationSlots();
+bool hasLocation(int i);
+void saveLocation(int i);
+bool teleportToLocation(int i);
+
 // Menu-side writes for cheats whose game data a cave cannot write. Call once per frame.
 void tick();
 

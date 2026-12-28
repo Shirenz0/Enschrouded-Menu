@@ -13,4 +13,8 @@ void onDeviceDestroyed(DeviceData* d);
 bool onPresent(DeviceData* d, VkQueue queue, uint32_t queueFamily, const VkPresentInfoKHR* info,
                VkSemaphore* doneSemaphore);
 
+// Menu paper white on HDR10 swapchains. 0 = automatic (Windows SDR white level of the game's
+// monitor, 200 nits when that cannot be read).
+void setPaperWhiteOverride(float nits);
+
 } // namespace overlay

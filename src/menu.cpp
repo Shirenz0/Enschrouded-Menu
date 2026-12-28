@@ -454,6 +454,27 @@ void teleportPanel()
     if (pillButton("Down 5##tp", bw, have))
         cheats::nudgeUp(-5);
     ImGui::Dummy(ImVec2(0, 2 * g_s));
+
+    // Map waypoint (set it on the map once after the menu loaded; lands 50 m above it).
+    if (pillButton(cheats::hasWaypoint() ? "To Waypoint##wp" : "Set a map waypoint##wp", w, have && cheats::hasWaypoint()))
+        cheats::teleportToWaypoint();
+    ImGui::Dummy(ImVec2(0, 2 * g_s));
+
+    // Location slots: Set N stores the current spot (kept between sessions), Go N teleports.
+    const int n = cheats::locationSlots();
+    for (int i = 0; i < n; ++i) {
+        char setL[24], goL[24];
+        snprintf(setL, sizeof(setL), "Set %d##ls%d", i + 1, i);
+        snprintf(goL, sizeof(goL), "Go %d##lg%d", i + 1, i);
+        if (i % 2)
+            ImGui::SameLine(0, gap);
+        if (pillButton(setL, bw, have))
+            cheats::saveLocation(i);
+        ImGui::SameLine(0, gap);
+        if (pillButton(goL, bw, have && cheats::hasLocation(i)))
+            cheats::teleportToLocation(i);
+    }
+    ImGui::Dummy(ImVec2(0, 2 * g_s));
 }
 
 // All registry rows of the current tab, with a section heading whenever it changes.

@@ -13,6 +13,7 @@
 #include "imgui_impl_vulkan.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -71,7 +72,54 @@ double secondsSince(const LARGE_INTEGER& t)
 // ImGui colours are sRGB. On an HDR10 swapchain (PQ, BT.2020) they would be read as PQ codes, so
 // white lands near 10000 nits. Re-encode every vertex colour: sRGB -> linear BT.709 -> BT.2020 ->
 // nits at paper white -> PQ. The font atlas is white, so vertex colours carry all the colour.
-constexpr float kPaperWhiteNits = 200.0f;
+// Paper white: the menu slider when set, else Windows' SDR white level of the game's monitor
+// (the brightness Windows itself gives SDR content in HDR mode), else 200 nits.
+constexpr float kDefaultPaperWhiteNits = 200.0f;
+std::atomic<float> g_paperWhiteOverride{0.0f};
+std::atomic<float> g_sdrWhiteNits{0.0f};
+
+float paperWhiteNits()
+{
+    float o = g_paperWhiteOverride.load();
+    if (o > 0.0f)
+        return o;
+    float s = g_sdrWhiteNits.load();
+    return s > 0.0f ? s : kDefaultPaperWhiteNits;
+}
+
+// DISPLAYCONFIG_SDR_WHITE_LEVEL of the display that shows `hwnd`: SDRWhiteLevel / 1000 * 80 nits.
+float querySdrWhiteNits(HWND hwnd)
+{
+    HMONITOR mon = MonitorFromWindow(hwnd ? hwnd : GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi))
+        return 0.0f;
+    UINT32 np = 0, nm = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) != ERROR_SUCCESS)
+        return 0.0f;
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(np);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(nm);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths.data(), &nm, modes.data(), nullptr) != ERROR_SUCCESS)
+        return 0.0f;
+    for (UINT32 i = 0; i < np; ++i) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME src{};
+        src.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        src.header.size = sizeof(src);
+        src.header.adapterId = paths[i].sourceInfo.adapterId;
+        src.header.id = paths[i].sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&src.header) != ERROR_SUCCESS || wcscmp(src.viewGdiDeviceName, mi.szDevice) != 0)
+            continue;
+        DISPLAYCONFIG_SDR_WHITE_LEVEL w{};
+        w.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+        w.header.size = sizeof(w);
+        w.header.adapterId = paths[i].targetInfo.adapterId;
+        w.header.id = paths[i].targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&w.header) == ERROR_SUCCESS && w.SDRWhiteLevel > 0)
+            return float(w.SDRWhiteLevel) / 1000.0f * 80.0f;
+    }
+    return 0.0f;
+}
 
 float pqEncode(float nits)
 {
@@ -95,7 +143,8 @@ ImU32 hdr10Colour(ImU32 c)
     float r2 = 0.6274f * r + 0.3293f * g + 0.0433f * b;
     float g2 = 0.0691f * r + 0.9195f * g + 0.0114f * b;
     float b2 = 0.0164f * r + 0.0880f * g + 0.8956f * b;
-    auto q = [](float v) { return ImU32(pqEncode(v * kPaperWhiteNits) * 255.0f + 0.5f); };
+    const float white = paperWhiteNits();
+    auto q = [white](float v) { return ImU32(pqEncode(v * white) * 255.0f + 0.5f); };
     return q(r2) | (q(g2) << 8) | (q(b2) << 16) | (c & 0xFF000000);
 }
 
@@ -356,6 +405,11 @@ void onSwapchainCreated(DeviceData* d, VkSwapchainKHR swapchain, const VkSwapcha
     g_swapchains[swapchain] = std::move(sc);
     LOG("swapchain created: %ux%u, format %d, colorspace %d, %u images, present mode %d", ci.imageExtent.width,
         ci.imageExtent.height, ci.imageFormat, ci.imageColorSpace, count, ci.presentMode);
+    if (ci.imageColorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT) {
+        g_sdrWhiteNits = querySdrWhiteNits(input::window());
+        LOG("hdr10: Windows SDR white level %.0f nits, menu paper white %.0f nits", g_sdrWhiteNits.load(),
+            paperWhiteNits());
+    }
 }
 
 void onSwapchainDestroyed(DeviceData*, VkSwapchainKHR swapchain)
@@ -488,6 +542,12 @@ bool onPresent(DeviceData* d, VkQueue queue, uint32_t queueFamily, const VkPrese
     }
     *doneSemaphore = im.done;
     return true;
+}
+
+void setPaperWhiteOverride(float nits)
+{
+    g_paperWhiteOverride = nits > 0.0f ? nits : 0.0f;
+    LOG("menu paper white %s: %.0f nits", nits > 0.0f ? "set" : "auto", paperWhiteNits());
 }
 
 } // namespace overlay
