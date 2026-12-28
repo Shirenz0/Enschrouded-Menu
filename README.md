@@ -152,6 +152,60 @@ The **Skill Tree Mod (Beta)** row switches the *Free Skills & Upgrades* data mod
 - The toggle only changes the `enabled=` line in `mods\free-skills\config.txt`. Everything else in that file stays as it is; edit it there to change the mod's own options.
 - Mods are loaded when the game starts, so **restart the game** after switching it. The row shows "Restart game to apply" as a reminder.
 
+## Dedicated servers (E-Menu Server)
+
+> **Status: in testing.** The server module is not part of the current download yet. This section describes how it works so server owners know what is coming.
+
+E-Menu also runs on an **Enshrouded dedicated server**. On a server the game logic runs server-side, so client cheats such as Run Speed or Infinite Mana are overruled by the server. E-Menu Server solves that: a small module loaded into `enshrouded_server.exe` applies the cheats on the server itself, switched from the **in-game text chat**.
+
+### How it works
+
+- The module is a drop-in `powrprof.dll` next to `enshrouded_server.exe`. It forwards the real Windows functions and adds E-Menu. Remove the file and the server is vanilla again.
+- It reads `emenu-server.json` from the server folder and reloads it within a few seconds when you change it, no restart needed.
+- Commands are chat lines that start with `$em1 `. They are **not hidden**: everyone on the server sees who switched what.
+- Every cheat is found by its byte pattern at start. If a game update moved one, only that cheat is disabled and logged; the server keeps running.
+- It logs to `logs/<date>.emenu.log` in the server folder (accepted and refused commands, pattern results). Codes are never logged.
+- Text chat must be on in `enshrouded_server.json` (`"enableTextChat": true`).
+
+### Who may use what
+
+Only players listed in `emenu-server.json` can switch anything, and only the cheats in their `allow` list:
+
+```json
+{
+  "version": 1,
+  "players": [
+    {
+      "steamId": "7656119xxxxxxxxxx",
+      "name": "label for yourself",
+      "code": "a secret only this player knows",
+      "plain": true,
+      "allow": ["*"],
+      "on": { "mana": "on" }
+    }
+  ]
+}
+```
+
+- `steamId`: the player's Steam ID (64-bit). The server reads the sender's Steam ID from the game session, not from the chat text.
+- `allow`: the chat keys this player may use, or `["*"]` for all of them.
+- `plain: true`: this player may type short commands (`$em1 <cheat> <value>`) directly in chat. Without it, a command must carry a signature made with the player's `code` (for E-Menu clients that send commands for you).
+- `on`: cheats that are switched on for this player as soon as the config loads.
+
+### Chat commands
+
+```
+$em1 mana on               per-player cheat on
+$em1 mana off              and off again
+$em1 always_day on         server-wide cheat
+$em1 build_area_size 3     cheats with a value take the value instead of on
+$em1 freeze_time off
+```
+
+**Per-player cheats** only affect the player who switched them: `god`, `mana`, `stamina` and `oxygen`. After `on`, do the matching action once within 10 seconds so the server can link the cheat to your character: cast a spell (mana), take a little damage (god), sprint or dodge (stamina), dive under water (oxygen).
+
+**Server-wide cheats** affect the whole world and every player on it. Their chat key is the menu name in lower case with underscores, for example `kill` (one-hit kill), `always_day`, `freeze_time`, `run_speed`, `build_outside_altar`, `build_in_shroud`, `build_in_crypts`, `altar_from_any_distance`, `build_area_size`, `block_material`. Purely visual options (water, camera, menu brightness) have no effect on a server.
+
 ## Screenshots
 
 <img src="docs/images/menu-toggles.gif" alt="Switching options on while playing" width="450">
