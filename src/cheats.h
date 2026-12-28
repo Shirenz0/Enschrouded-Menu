@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 namespace cheats {
 
 enum class Kind {
@@ -44,6 +46,12 @@ bool hasSavedPosition();
 void savePosition();
 bool teleportToSaved();
 void nudgeUp(int units);
+
+// Give item: puts `count` of stackable item `id` into the local player's backpack.
+// giveReady() is false until the game has shown the menu what it needs (see giveHint()).
+bool giveReady();
+const char* giveHint();
+bool giveItem(uint32_t id, uint32_t count);
 
 // Map waypoint (captured when the player sets one after the menu loaded).
 bool hasWaypoint();

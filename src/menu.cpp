@@ -5,6 +5,8 @@
 #include "menu.h"
 
 #include "cheats.h"
+#include "icons.h"
+#include "items.h"
 #include "gamepad.h"
 #include "log.h"
 #include "mods.h"
@@ -12,6 +14,7 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 
+#include <cctype>
 #include <windows.h>
 
 namespace menu {
@@ -25,7 +28,7 @@ struct Fonts {
     ImFont* title = nullptr;
 };
 
-const char* const kTabs[] = {"Player", "Move", "World", "Build", "Camera", "Mods"};
+const char* const kTabs[] = {"Player", "Move", "World", "Build", "Camera", "Items", "Mods"};
 constexpr int kTabCount = int(sizeof(kTabs) / sizeof(kTabs[0]));
 
 Fonts g_font;
@@ -477,9 +480,176 @@ void teleportPanel()
     ImGui::Dummy(ImVec2(0, 2 * g_s));
 }
 
+// --- Items tab: catalogue with icons, search, group filter and Give -------------------------
+
+void rowHint(const char* text, bool highlight);
+
+ImU32 rarityColour(const std::string& r)
+{
+    if (r == "Uncommon") return IM_COL32(120, 220, 110, 255);
+    if (r == "Rare") return IM_COL32(90, 160, 255, 255);
+    if (r == "Epic") return IM_COL32(190, 120, 255, 255);
+    if (r == "Legendary") return IM_COL32(255, 160, 50, 255);
+    return IM_COL32(225, 228, 235, 255);
+}
+
+void itemsTab()
+{
+    static char query[64] = "";
+    static int group = 0;
+    static int amountMode = 1; // 0 = 1, 1 = 10, 2 = 100, 3 = full stack
+    static uint32_t selected = 0;
+    static std::string status;
+    static std::vector<int> view;
+    static std::string lastQuery = "\x01";
+    static int lastGroup = -1;
+    static size_t lastCount = 0;
+
+    items::load();
+    float w = ImGui::GetContentRegionAvail().x;
+    if (const char* err = items::error()) {
+        section("ITEMS");
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + w);
+        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.4f, 1.0f), "%s", err);
+        ImGui::PopTextWrapPos();
+        return;
+    }
+    if (!items::ready()) {
+        section("ITEMS");
+        ImGui::TextDisabled("Loading the item catalogue...");
+        return;
+    }
+    const auto& all = items::all();
+
+    section("SEARCH");
+    ImGui::SetNextItemWidth(w);
+    ImGui::InputTextWithHint("##itemsearch", "Search items (name)", query, sizeof(query));
+
+    // group picker: one line, previous / name / next
+    float gap = 6 * g_s;
+    float bw = 34 * g_s;
+    if (pillButton("<##grp", bw))
+        group = (group + int(items::Group::Count) - 1) % int(items::Group::Count);
+    ImGui::SameLine(0, gap);
+    {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        float mw = w - 2 * bw - 2 * gap;
+        ImGui::Dummy(ImVec2(mw, 28 * g_s));
+        const char* gn = items::groupName(items::Group(group));
+        ImVec2 ts = g_font.body->CalcTextSizeA(g_font.body->FontSize, FLT_MAX, 0.0f, gn);
+        dl->AddText(g_font.body, g_font.body->FontSize, ImVec2(p.x + (mw - ts.x) * 0.5f, p.y + (28 * g_s - ts.y) * 0.5f),
+                    col(kAmber), gn);
+    }
+    ImGui::SameLine(0, gap);
+    if (pillButton(">##grp", bw))
+        group = (group + 1) % int(items::Group::Count);
+
+    // amount
+    const char* amounts[] = {"1", "10", "100", "Stack"};
+    float aw = (w - 3 * gap) / 4.0f;
+    for (int i = 0; i < 4; ++i) {
+        if (i)
+            ImGui::SameLine(0, gap);
+        char lbl[24];
+        snprintf(lbl, sizeof(lbl), "%s%s##amt%d", amountMode == i ? "> " : "", amounts[i], i);
+        if (pillButton(lbl, aw))
+            amountMode = i;
+    }
+
+    // filtered view (rebuilt only when the query or group changes)
+    std::string q = query;
+    for (char& ch : q)
+        ch = char(tolower(static_cast<unsigned char>(ch)));
+    if (q != lastQuery || group != lastGroup || all.size() != lastCount) {
+        view.clear();
+        for (int i = 0; i < int(all.size()); ++i) {
+            const items::Item& it = all[i];
+            if (group != 0 && int(it.group) != group)
+                continue;
+            if (!q.empty() && it.search.find(q) == std::string::npos)
+                continue;
+            view.push_back(i);
+        }
+        lastQuery = q;
+        lastGroup = group;
+        lastCount = all.size();
+    }
+
+    char head[64];
+    snprintf(head, sizeof(head), "ITEMS (%d)", int(view.size()));
+    section(head);
+
+    const float rowH = 44 * g_s;
+    const float iconSz = 36 * g_s;
+    const float giveW = 64 * g_s;
+    ImGui::BeginChild("##itemlist", ImVec2(w, 420 * g_s), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImGuiListClipper clip;
+    clip.Begin(int(view.size()), rowH);
+    while (clip.Step()) {
+        for (int r = clip.DisplayStart; r < clip.DisplayEnd; ++r) {
+            const items::Item& it = all[view[r]];
+            ImGui::PushID(int(it.id));
+            ImVec2 p = ImGui::GetCursorScreenPos();
+            float cw = ImGui::GetContentRegionAvail().x;
+            bool sel = selected == it.id;
+            ImGui::InvisibleButton("##row", ImVec2(cw - giveW - gap, rowH - 4 * g_s));
+            bool hov = ImGui::IsItemHovered();
+            if (ImGui::IsItemClicked())
+                selected = it.id;
+            if (sel || hov)
+                dl->AddRectFilled(p, p + ImVec2(cw, rowH - 4 * g_s), IM_COL32(255, 255, 255, sel ? 22 : 12), 6 * g_s);
+            // icon
+            ImVec2 ia = p + ImVec2(4 * g_s, (rowH - 4 * g_s - iconSz) * 0.5f);
+            dl->AddRectFilled(ia, ia + ImVec2(iconSz, iconSz), IM_COL32(255, 255, 255, 10), 4 * g_s);
+            if (it.hasIcon)
+                if (ImTextureID tex = icons::get(it.id))
+                    dl->AddImage(tex, ia, ia + ImVec2(iconSz, iconSz), ImVec2(0, 0), ImVec2(1, 1), icons::kTint);
+            // text
+            float tx = ia.x + iconSz + 8 * g_s;
+            dl->PushClipRect(ImVec2(tx, p.y), ImVec2(p.x + cw - giveW - gap, p.y + rowH), true);
+            dl->AddText(g_font.body, g_font.body->FontSize, ImVec2(tx, p.y + 3 * g_s), rarityColour(it.rarity), it.name.c_str());
+            char sub[96];
+            if (items::giveable(it))
+                snprintf(sub, sizeof(sub), "%s  -  stack %u", it.category.c_str(), it.maxStack);
+            else
+                snprintf(sub, sizeof(sub), "%s  -  gear later", it.category.c_str());
+            dl->AddText(g_font.tiny, g_font.tiny->FontSize, ImVec2(tx, p.y + 4 * g_s + g_font.body->FontSize), kTextDim, sub);
+            dl->PopClipRect();
+            // give
+            ImGui::SameLine(0, gap);
+            ImGui::SetCursorScreenPos(ImVec2(p.x + cw - giveW, p.y + (rowH - 4 * g_s - 28 * g_s) * 0.5f));
+            bool can = items::giveable(it) && cheats::giveReady();
+            if (pillButton("Give##g", giveW, can)) {
+                uint32_t n = amountMode == 0 ? 1 : amountMode == 1 ? 10 : amountMode == 2 ? 100 : it.maxStack;
+                if (n > it.maxStack)
+                    n = it.maxStack;
+                bool ok = cheats::giveItem(it.id, n);
+                char buf[160];
+                snprintf(buf, sizeof(buf), ok ? "Sent %u x %s to your backpack" : "Could not give %u x %s", n, it.name.c_str());
+                status = buf;
+                selected = it.id;
+            }
+            ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + rowH));
+            ImGui::PopID();
+        }
+    }
+    ImGui::EndChild();
+
+    if (!cheats::giveReady())
+        rowHint(cheats::giveHint(), true);
+    else if (!status.empty())
+        rowHint(status.c_str(), false);
+}
+
 // All registry rows of the current tab, with a section heading whenever it changes.
 void tabContent()
 {
+    if (strcmp(kTabs[g_tab], "Items") == 0) {
+        itemsTab();
+        return;
+    }
     if (g_tab == kTabCount - 1) { // Mods
         section("MODS");
         skillTreeToggle();

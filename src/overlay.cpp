@@ -7,6 +7,7 @@
 #include "gamepad.h"
 #include "input.h"
 #include "log.h"
+#include "icons.h"
 #include "menu.h"
 
 #include "imgui.h"
@@ -153,6 +154,10 @@ void encodeHdr10(ImDrawData* dd)
     std::unordered_map<ImU32, ImU32> cache;
     for (ImDrawList* list : dd->CmdLists) {
         for (ImDrawVert& v : list->VtxBuffer) {
+            if (v.col == icons::kTint) { // icon pixels are PQ-encoded already: keep full white
+                v.col = 0xFFFFFFFF;
+                continue;
+            }
             auto it = cache.find(v.col);
             if (it == cache.end())
                 it = cache.emplace(v.col, hdr10Colour(v.col)).first;
@@ -349,11 +354,15 @@ bool initBackend(DeviceData* d, VkQueue queue, uint32_t family, const Swapchain&
     ii.Device = d->device;
     ii.QueueFamily = family;
     ii.Queue = queue;
-    ii.DescriptorPoolSize = IMGUI_IMPL_VULKAN_MINIMUM_IMAGE_SAMPLER_POOL_SIZE + 8;
+    ii.DescriptorPoolSize = IMGUI_IMPL_VULKAN_MINIMUM_IMAGE_SAMPLER_POOL_SIZE + 8 + icons::kMaxTextures;
     ii.RenderPass = g_renderPass;
     ii.MinImageCount = 2;
     ii.ImageCount = kImGuiRingSize;
     ii.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+    ii.CheckVkResultFn = [](VkResult r) {
+        if (r < 0)
+            LOG("imgui vulkan backend error %d", int(r));
+    };
     if (!ImGui_ImplVulkan_Init(&ii)) {
         LOG("ImGui_ImplVulkan_Init failed");
         d->DestroyRenderPass(d->device, g_renderPass, nullptr);
@@ -362,6 +371,7 @@ bool initBackend(DeviceData* d, VkQueue queue, uint32_t family, const Swapchain&
     }
 
     QueryPerformanceCounter(&g_initTime);
+    icons::setDevice(d, queue, family);
     g_backendReady = true;
     LOG("overlay backend ready: queue family %u, format %d", family, sc.format);
     return true;
@@ -374,6 +384,7 @@ void shutdownBackend()
     for (auto& [handle, sc] : g_swapchains)
         if (sc.dev == g_dev)
             releaseImages(sc);
+    icons::shutdown(); // before the backend: its descriptor sets come from the backend pool
     ImGui_ImplVulkan_Shutdown();
     g_dev->DestroyRenderPass(g_dev->device, g_renderPass, nullptr);
     g_renderPass = VK_NULL_HANDLE;
@@ -497,6 +508,7 @@ bool onPresent(DeviceData* d, VkQueue queue, uint32_t queueFamily, const VkPrese
     input::feedImGui(io, sc.extent);
     gamepad::feedImGui(io);
 
+    icons::frame(sc.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT); // uploads icons decoded since last frame
     ImGui_ImplVulkan_NewFrame();
     ImGui::NewFrame();
     menu::FrameInfo fi{open, watermark, sc.extent.width, sc.extent.height, int(sc.format), int(sc.colorSpace)};
@@ -542,6 +554,11 @@ bool onPresent(DeviceData* d, VkQueue queue, uint32_t queueFamily, const VkPrese
     }
     *doneSemaphore = im.done;
     return true;
+}
+
+uint32_t encodeHdr10Pixel(uint32_t rgba)
+{
+    return hdr10Colour(rgba);
 }
 
 void setPaperWhiteOverride(float nits)

@@ -14,12 +14,37 @@
 
 #include <atomic>
 #include <cstring>
+#include <mutex>
+#include <vector>
 
 namespace input {
 namespace {
 
 std::atomic<bool> g_open{false};
 std::atomic<int> g_wheel{0};
+// Typed text and edit keys for ImGui text fields (Items search), queued on the window thread and
+// handed to ImGui on the render thread.
+struct TextEvent {
+    bool isChar;
+    uint32_t value; // UTF-16 unit or ImGuiKey
+};
+std::mutex g_textMutex;
+std::vector<TextEvent> g_text;
+
+ImGuiKey editKey(WPARAM vk)
+{
+    switch (vk) {
+    case VK_BACK: return ImGuiKey_Backspace;
+    case VK_DELETE: return ImGuiKey_Delete;
+    case VK_LEFT: return ImGuiKey_LeftArrow;
+    case VK_RIGHT: return ImGuiKey_RightArrow;
+    case VK_HOME: return ImGuiKey_Home;
+    case VK_END: return ImGuiKey_End;
+    case VK_RETURN: return ImGuiKey_Enter;
+    case VK_ESCAPE: return ImGuiKey_Escape;
+    default: return ImGuiKey_None;
+    }
+}
 std::atomic<HWND> g_hwnd{nullptr};
 WNDPROC g_origWndProc = nullptr;
 bool g_f2WasDown = false;
@@ -157,6 +182,17 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             SetCursor(nullptr); // ImGui draws its own cursor
             return TRUE;
         }
+        if (msg == WM_CHAR && wp >= 0x20 && wp != 0x7F) {
+            std::lock_guard<std::mutex> lk(g_textMutex);
+            if (g_text.size() < 256)
+                g_text.push_back({true, uint32_t(wp)});
+        } else if (msg == WM_KEYDOWN) {
+            if (ImGuiKey k = editKey(wp); k != ImGuiKey_None) {
+                std::lock_guard<std::mutex> lk(g_textMutex);
+                if (g_text.size() < 256)
+                    g_text.push_back({false, uint32_t(k)});
+            }
+        }
         // Key-up / button-up still reach the game so nothing stays pressed.
         if (isKeyOrMouseInput(msg))
             return 0;
@@ -257,6 +293,19 @@ void feedImGui(ImGuiIO& io, const VkExtent2D& extent)
     io.AddMouseButtonEvent(2, (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0);
     if (int wheel = g_wheel.exchange(0))
         io.AddMouseWheelEvent(0.0f, wheel / float(WHEEL_DELTA));
+    std::vector<TextEvent> text;
+    {
+        std::lock_guard<std::mutex> lk(g_textMutex);
+        text.swap(g_text);
+    }
+    for (const TextEvent& t : text) {
+        if (t.isChar) {
+            io.AddInputCharacterUTF16(ImWchar16(t.value));
+        } else {
+            io.AddKeyEvent(ImGuiKey(t.value), true);
+            io.AddKeyEvent(ImGuiKey(t.value), false);
+        }
+    }
 }
 
 } // namespace input

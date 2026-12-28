@@ -51,6 +51,7 @@ E-Menu is a Vulkan implicit layer that adds a glass style overlay menu to Enshro
 | **World** | Always Day, Freeze Time, Time of Day, Game Speed, Dumb Enemies, Transparent Water, Invisible Water, Water Glow |
 | **Build** | Build Outside Altar, Build in Shroud, Build in Crypts, Altar From Any Distance, Build Range, Build Area Size, Block Material, Free Crafting, No Durability Loss, Max Stack Size, Dragged Item Amount |
 | **Camera** | First Person, Stable Camera Distance, Camera Distance, Center Camera, Menu Brightness (HDR) |
+| **Items** | Every item with its icon, search and group filter; **Give** puts materials, food, ammo and building blocks straight into your backpack |
 | **Mods** | Toggle for a Skill Tree data mod (applies after a restart) |
 
 Sliders return to their default value to switch an option off. Toggles with a value (Water Glow, Camera Distance, Block Material, Max Stack Size, Safe Fall Height, Fly) show their slider once switched on.
@@ -143,6 +144,27 @@ An orange bar on the left of a row means the option is active. The header shows 
 | **Camera Distance** | Sets how far the camera sits behind your character. | Toggle, then set 0 to 20 (default 4). |
 | **Center Camera** | Removes the over-the-shoulder offset, so the camera sits straight behind your character. | Toggle. |
 | **Menu Brightness (HDR)** | Brightness of the menu itself on an HDR screen. Off uses the Windows brightness for SDR content of your monitor. | Toggle, then set 80 to 480 nits (default 200). |
+
+### Items
+
+A list of every item in the game with its icon, rarity colour, category and stack size, taken from the [Enschrouded-Items](https://github.com/Shirenz0/Enschrouded-Items) catalogue.
+
+| Option | What it does | How to use |
+|---|---|---|
+| **Search** | Shows only items whose name contains the text. | Click the box and type. While the menu is open, keys go to the menu, not the game. |
+| **Group** | Materials, Food, Ammo, Building, Weapons, Armor, Tools, Other or All. | `<` and `>` next to the group name. |
+| **Amount** | How many items **Give** puts in: 1, 10, 100 or one full stack. | Pick one of the four buttons. |
+| **Give** | Puts the item into your backpack through the game's own item code, so it tops up existing stacks first, then fills free slots, and is saved like any item you picked up. If the backpack is full, what fits is kept. | Press **Give** on a row. Works for stackable items (materials, food, ammo, blocks). Weapons and armor show *gear later*. |
+
+Give works in your own world (single player, or a world you host) while you are the only player in it. On a dedicated server, or with friends in your world, it stays off for now.
+
+**Setting up the catalogue.** E-Menu does not ship any game pictures. Download or clone [Enschrouded-Items](https://github.com/Shirenz0/Enschrouded-Items) and put the path of that folder on the first line of `%LOCALAPPDATA%\EnshroudedMenu\items-path.txt`, for example:
+
+```
+D:\Games\Enschrouded-Items
+```
+
+Without that file, E-Menu looks in `%LOCALAPPDATA%\EnshroudedMenu\items` (the folder must contain `data\items.json` and `images\icons`). The Items tab says so when it cannot find the catalogue.
 
 ### Mods: Skill Tree Mod
 
@@ -270,12 +292,14 @@ Requirements:
 - Windows x64, MSVC (Visual Studio 2022 or newer), C++20
 - [Dear ImGui](https://github.com/ocornut/imgui) 1.91.9 with `backends/imgui_impl_vulkan`
 - [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) 1.4.304
+- [nlohmann/json](https://github.com/nlohmann/json) 3.11.3 (single header `nlohmann/json.hpp`, for the item catalogue)
 
 Build a 64-bit DLL from `src/*.cpp` plus the ImGui core and Vulkan backend sources, with:
 
 - defines `VK_NO_PROTOTYPES`, `IMGUI_IMPL_VULKAN_NO_PROTOTYPES`, `VK_USE_PLATFORM_WIN32_KHR`, `WIN32_LEAN_AND_MEAN`, `NOMINMAX`
 - `src/exports.def` as module definition file (it exports the layer entry points)
-- link `user32`, `shell32`, `dinput8`, `dxguid`
+- link `user32`, `shell32`, `dinput8`, `dxguid`, `ole32`, `windowscodecs` (icons are decoded with Windows Imaging Component)
+- `src/items.cpp` needs C++ exceptions (`/EHsc`); they never leave that file
 - static CRT (`/MT`) recommended, so the DLL has no runtime dependency
 
 Name the output `EnshroudedMenu.dll` so it matches `library_path` in the manifest.

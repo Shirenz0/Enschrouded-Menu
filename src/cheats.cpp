@@ -1451,6 +1451,146 @@ bool prepareGameSpeed(Cheat& c)
                     }) && ok;
 }
 
+// --- GIVE ITEM ---------------------------------------------------------------------------------
+// The game's own admin "inventory create" handler (fn 0x140402050, build 27410447) runs inside the
+// server player-input system fn 0x140409C70 (in-process server of a local or hosted world). The
+// game calls it as (sys = r13, itemDef, entityId, action, query = rbp-60h); it opens an inventory
+// transaction, creates the items (tops up stacks, then empty slots; the game picks the container)
+// and commits. We call it ourselves from a cave at the system's per-player loop head, on the same
+// thread, when the menu has a request. The handler reads the item def only as the count
+// (word [def+14h], with action+0Eh createFullStack set), so a copy of the def with our count
+// gives an exact amount. With more than one player seen, Give refuses (who is "you" is unknown).
+struct GiveState {
+    volatile LONG pending;
+    uint32_t itemId;
+    uint32_t count;
+    volatile LONG done;
+    volatile LONG failed;
+    volatile LONG lastError; // 0 ok, 1 unknown item, 2 gear, 3 several players, 4 fault
+    volatile ULONGLONG lastSeen;
+};
+using FnCurEntity = uint32_t* (*)(void* sys, uint32_t* out);
+using FnItemLookup = void* (*)(uint32_t itemId, void* db);
+using FnAdminCreate = void (*)(void* sys, void* def, uint32_t entity, void* action, void* query);
+Hook g_giveHook;
+GiveState* g_give = nullptr;
+void** g_giveTickPtr = nullptr;
+FnCurEntity g_fnCur = nullptr;
+FnItemLookup g_fnLookup = nullptr;
+FnAdminCreate g_fnAdmin = nullptr;
+uint32_t g_seenId[8] = {};
+ULONGLONG g_seenAt[8] = {};
+
+int recentPlayers(ULONGLONG now)
+{
+    int n = 0;
+    for (int i = 0; i < 8; ++i)
+        n += g_seenId[i] && now - g_seenAt[i] < 3000;
+    return n;
+}
+
+void notePlayer(uint32_t id, ULONGLONG now)
+{
+    int slot = -1, oldest = 0;
+    for (int i = 0; i < 8; ++i) {
+        if (g_seenId[i] == id) {
+            slot = i;
+            break;
+        }
+        if (g_seenAt[i] < g_seenAt[oldest])
+            oldest = i;
+    }
+    if (slot < 0)
+        slot = oldest;
+    g_seenId[slot] = id;
+    g_seenAt[slot] = now;
+}
+
+void giveCall(void* sys, uint8_t* rbp, uint32_t ent)
+{
+    void* db = *reinterpret_cast<void**>(rbp + 0x78);
+    void* def = g_fnLookup(g_give->itemId, db);
+    if (!def) {
+        g_give->lastError = 1;
+        return;
+    }
+    uint8_t gearByte = *(static_cast<uint8_t*>(def) + 0x5DC);
+    if (gearByte & 2) {
+        g_give->lastError = 2;
+        return;
+    }
+    alignas(16) uint8_t fake[0x20] = {};
+    memcpy(fake, def, 0x18);
+    *reinterpret_cast<uint16_t*>(fake + 0x14) = uint16_t(g_give->count > 65535 ? 65535 : g_give->count);
+    alignas(16) uint8_t act[0x20] = {};
+    *reinterpret_cast<uint32_t*>(act) = g_give->itemId;
+    act[0x0E] = 1; // createFullStack: count = word [def+14h]
+    g_fnAdmin(sys, fake, ent, act, rbp - 0x60);
+    g_give->lastError = 0;
+    InterlockedIncrement(&g_give->done);
+}
+
+void giveTick(void* sys, uint8_t* rbp)
+{
+    __try {
+        uint32_t ent = 0;
+        g_fnCur(sys, &ent);
+        ULONGLONG now = GetTickCount64();
+        g_give->lastSeen = now;
+        if (ent)
+            notePlayer(ent, now);
+        if (!g_give->pending)
+            return;
+        if (recentPlayers(now) > 1)
+            g_give->lastError = 3;
+        else
+            giveCall(sys, rbp, ent);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_give->lastError = 4;
+    }
+    if (g_give->lastError)
+        InterlockedIncrement(&g_give->failed);
+    InterlockedExchange(&g_give->pending, 0);
+}
+
+void prepareGive()
+{
+    g_give = static_cast<GiveState*>(take(sizeof(GiveState), 16));
+    memset(const_cast<GiveState*>(g_give), 0, sizeof(GiveState));
+    g_giveTickPtr = static_cast<void**>(take(8, 8));
+    *g_giveTickPtr = reinterpret_cast<void*>(&giveTick);
+    uintptr_t site = find("give_loop", "4C 8B 65 B0 48 8D 95 80 02 00 00 48 8B 5D 50 49 8B CD");
+    g_fnAdmin = reinterpret_cast<FnAdminCreate>(
+        find("admin_create_fn", "48 89 5C 24 10 55 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 F0 8D FF FF B8 10 73 00 00"));
+    g_fnLookup = reinterpret_cast<FnItemLookup>(
+        find("item_lookup", "89 4C 24 08 48 83 EC 28 85 C9 74 1B 48 8D 4A 38 48 8D 54 24 30 E8"));
+    if (!site || !g_fnAdmin || !g_fnLookup)
+        return;
+    // current-entity function: the call right after the site (E8 rel32 at site+16h)
+    const uint8_t* c = reinterpret_cast<const uint8_t*>(site + 0x16);
+    if (c[0] != 0xE8) {
+        LOG("Give: unexpected bytes after the site, Give disabled");
+        return;
+    }
+    int32_t rel;
+    memcpy(&rel, c + 1, 4);
+    g_fnCur = reinterpret_cast<FnCurEntity>(site + 0x1B + intptr_t(rel));
+    // mov r12,[rbp-50h] ; lea rdx,[rbp+280h]. rsp is 16-aligned here; volatile regs and flags are
+    // dead (the next code reloads rdx/rbx/rcx and calls).
+    if (caveHook(g_giveHook, "Give Item", site, {0x4C, 0x8B, 0x65, 0xB0, 0x48, 0x8D, 0x95, 0x80, 0x02, 0x00, 0x00},
+                 [](patch::Emitter& e, uintptr_t back) {
+                     e.bytes({0x4C, 0x8B, 0x65, 0xB0});                   // mov r12,[rbp-50h]
+                     e.bytes({0x48, 0x83, 0xEC, 0x20});                   // sub rsp,20h (shadow space)
+                     e.bytes({0x49, 0x8B, 0xCD});                         // mov rcx,r13 (system)
+                     e.bytes({0x48, 0x8B, 0xD5});                         // mov rdx,rbp
+                     e.ripRel({0xFF, 0x15}, g_giveTickPtr);               // call [giveTick]
+                     e.bytes({0x48, 0x83, 0xC4, 0x20});                   // add rsp,20h
+                     e.bytes({0x48, 0x8D, 0x95, 0x80, 0x02, 0x00, 0x00}); // lea rdx,[rbp+280h]
+                     e.jmpAbs(back);
+                 }))
+        apply(g_giveHook, true);
+}
+
 // --- TELEPORT: waypoint + location slots ------------------------------------------------------
 // Client input builder fn 0x1403B4200 copies the local player's map waypoint (24 bytes, three
 // int64 32.32, y = up) from [rdi] into its input block; only local-player events reach the site.
@@ -1762,6 +1902,7 @@ void init()
     prepareCoordinates();
     prepareXpCapture();
     prepareWaypoint();
+    prepareGive();
     LOG("cheats: %d registered, %d bytes of cave memory used", int(g_cheats.size()), int(g_used));
 }
 
@@ -1858,6 +1999,39 @@ bool teleportToSaved()
     bool ok = safeWrite(reinterpret_cast<void*>(*g_coordPtr), g_savedPos, sizeof(g_savedPos));
     LOG("teleport to saved position: %s", ok ? "ok" : "failed");
     return ok;
+}
+
+bool giveReady()
+{
+    return g_give && g_giveHook.on && GetTickCount64() - g_give->lastSeen < 3000 && recentPlayers(GetTickCount64()) <= 1;
+}
+
+const char* giveHint()
+{
+    if (!g_give || !g_giveHook.on)
+        return "Give is not available (game code changed).";
+    ULONGLONG now = GetTickCount64();
+    if (now - g_give->lastSeen >= 3000)
+        return "Give works in your own world (single player or when you host).";
+    if (recentPlayers(now) > 1)
+        return "Give works only when you are alone in the world for now.";
+    switch (g_give->lastError) {
+    case 1: return "That item is not known to the game.";
+    case 2: return "Gear comes later.";
+    case 4: return "The game refused the item.";
+    default: return "";
+    }
+}
+
+bool giveItem(uint32_t id, uint32_t count)
+{
+    if (!giveReady() || g_give->pending || !id || !count)
+        return false;
+    g_give->itemId = id;
+    g_give->count = count;
+    InterlockedExchange(&g_give->pending, 1); // last: the game thread picks it up next tick
+    LOG("Give: %u x item %u requested", count, id);
+    return true;
 }
 
 bool hasWaypoint()
