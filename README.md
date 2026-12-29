@@ -28,6 +28,11 @@
     <td align="center"><img src="docs/images/panel-camera.png" alt="Camera tab" width="260"><br><b>Camera</b></td>
     <td align="center"><img src="docs/images/panel-mods.png" alt="Mods tab" width="260"><br><b>Mods</b></td>
   </tr>
+  <tr>
+    <td align="center"><img src="docs/images/panel-items.png" alt="Items tab" width="260"><br><b>Items</b></td>
+    <td align="center"><img src="docs/images/panel-items-ammo.png" alt="Items tab, Ammo group" width="260"><br><b>Items: Ammo</b></td>
+    <td align="center"><img src="docs/images/items-scroll.gif" alt="Scrolling the item list" width="260"><br><b>Item list</b></td>
+  </tr>
 </table>
 
 </div>
@@ -232,13 +237,14 @@ $em1 freeze_time off
 
 ## Screenshots
 
-<img src="docs/images/menu-toggles.gif" alt="Switching options on while playing" width="450">
+<img src="docs/images/items-scroll.gif" alt="Scrolling through the item list with icons and Give buttons" width="408">
 
 | | |
 |---|---|
 | ![Player tab in game](docs/images/menu-player.png) | ![Move tab in game](docs/images/menu-move.png) |
 | ![World tab in game](docs/images/menu-world.png) | ![Build tab in game](docs/images/menu-build.png) |
 | ![Camera tab in game](docs/images/menu-camera.png) | ![Mods tab in game](docs/images/menu-mods.png) |
+| ![Items tab in game](docs/images/menu-items.png) | ![Items tab, Ammo group, in game](docs/images/menu-items-ammo.png) |
 
 ![Flying over the landscape](docs/images/flight.gif)
 
