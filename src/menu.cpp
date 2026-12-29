@@ -110,7 +110,7 @@ void header()
 
     // Version pill, right aligned on the title line.
     ImFont* sf = g_font.small;
-    const char* pill = "v0.5.2";
+    const char* pill = "v0.6.0";
     ImVec2 ps = sf->CalcTextSizeA(sf->FontSize, FLT_MAX, 0.0f, pill);
     ImVec2 pad(7 * g_s, 3 * g_s);
     ImVec2 pa(p.x + w - ps.x - pad.x * 2, y + (tf->FontSize - ps.y) * 0.5f - pad.y);
@@ -204,8 +204,15 @@ void navBeginFrame()
 bool navItem(ImVec2 a, ImVec2 b)
 {
     bool focused = g_nav.counter++ == g_nav.focus && gamepad::active();
-    if (focused)
+    if (focused) {
         ImGui::GetWindowDrawList()->AddRect(a, b, col(kAmber, 0.9f), 6 * g_s, 0, 1.5f * g_s);
+        // keep the controller row visible when the tab body scrolls
+        float top = ImGui::GetWindowPos().y, bottom = top + ImGui::GetWindowSize().y;
+        if (a.y < top)
+            ImGui::SetScrollY(ImGui::GetScrollY() - (top - a.y) - 8 * g_s);
+        else if (b.y > bottom)
+            ImGui::SetScrollY(ImGui::GetScrollY() + (b.y - bottom) + 8 * g_s);
+    }
     return focused;
 }
 
@@ -521,12 +528,38 @@ void itemsTab()
     }
     const auto& all = items::all();
 
+    // search field: a real input field (frame, amber border while typing), focused whenever the
+    // Items tab is opened so typing goes straight in; X clears it.
+    static int lastSeenFrame = -10;
+    static bool searchActive = false;
+    float gap = 6 * g_s;
+    bool entered = ImGui::GetFrameCount() - lastSeenFrame > 1;
+    lastSeenFrame = ImGui::GetFrameCount();
     section("SEARCH");
-    ImGui::SetNextItemWidth(w);
-    ImGui::InputTextWithHint("##itemsearch", "Search items (name)", query, sizeof(query));
+    float clearW = query[0] ? 34 * g_s : 0.0f;
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 8 * g_s);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(12 * g_s, 9 * g_s));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(255, 255, 255, 20));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, IM_COL32(255, 255, 255, 30));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, IM_COL32(255, 255, 255, 34));
+    ImGui::PushStyleColor(ImGuiCol_Border, searchActive ? col(kAmber, 0.95f) : IM_COL32(255, 255, 255, 70));
+    ImGui::PushStyleColor(ImGuiCol_TextDisabled, IM_COL32(215, 220, 230, 150)); // placeholder
+    ImGui::SetNextItemWidth(w - (clearW > 0 ? clearW + gap : 0.0f));
+    if (entered)
+        ImGui::SetKeyboardFocusHere();
+    ImGui::InputTextWithHint("##itemsearch", "Type here to search items...", query, sizeof(query));
+    searchActive = ImGui::IsItemActive();
+    ImGui::PopStyleColor(5);
+    ImGui::PopStyleVar(3);
+    if (clearW > 0) {
+        ImGui::SameLine(0, gap);
+        if (pillButton("X##clearsearch", clearW))
+            query[0] = 0;
+    }
+    ImGui::Dummy(ImVec2(0, 4 * g_s));
 
     // group picker: one line, previous / name / next
-    float gap = 6 * g_s;
     float bw = 34 * g_s;
     if (pillButton("<##grp", bw))
         group = (group + int(items::Group::Count) - 1) % int(items::Group::Count);
@@ -582,7 +615,7 @@ void itemsTab()
 
     const float rowH = 44 * g_s;
     const float iconSz = 36 * g_s;
-    const float giveW = 64 * g_s;
+    const float giveW = 76 * g_s;
     ImGui::BeginChild("##itemlist", ImVec2(w, 420 * g_s), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImGuiListClipper clip;
@@ -611,23 +644,29 @@ void itemsTab()
             dl->PushClipRect(ImVec2(tx, p.y), ImVec2(p.x + cw - giveW - gap, p.y + rowH), true);
             dl->AddText(g_font.body, g_font.body->FontSize, ImVec2(tx, p.y + 3 * g_s), rarityColour(it.rarity), it.name.c_str());
             char sub[96];
-            if (items::giveable(it))
+            if (it.maxStack > 1)
                 snprintf(sub, sizeof(sub), "%s  -  stack %u", it.category.c_str(), it.maxStack);
             else
-                snprintf(sub, sizeof(sub), "%s  -  gear later", it.category.c_str());
+                snprintf(sub, sizeof(sub), "%s  -  single item", it.category.c_str());
             dl->AddText(g_font.tiny, g_font.tiny->FontSize, ImVec2(tx, p.y + 4 * g_s + g_font.body->FontSize), kTextDim, sub);
             dl->PopClipRect();
             // give
             ImGui::SameLine(0, gap);
             ImGui::SetCursorScreenPos(ImVec2(p.x + cw - giveW, p.y + (rowH - 4 * g_s - 28 * g_s) * 0.5f));
-            bool can = items::giveable(it) && cheats::giveReady();
-            if (pillButton("Give##g", giveW, can)) {
-                uint32_t n = amountMode == 0 ? 1 : amountMode == 1 ? 10 : amountMode == 2 ? 100 : it.maxStack;
-                if (n > it.maxStack)
-                    n = it.maxStack;
-                bool ok = cheats::giveItem(it.id, n);
+            // Every item can be given. The chosen amount never goes past what the item allows:
+            // 10 or 100 on a single item becomes 1, on a stack of 20 it becomes 20.
+            uint32_t want = amountMode == 0 ? 1 : amountMode == 1 ? 10 : amountMode == 2 ? 100 : it.maxStack;
+            uint32_t n = want > it.maxStack ? (it.maxStack ? it.maxStack : 1) : want;
+            char giveL[32];
+            snprintf(giveL, sizeof(giveL), "Give %u##g", n);
+            if (pillButton(giveL, giveW, true)) {
                 char buf[160];
-                snprintf(buf, sizeof(buf), ok ? "Sent %u x %s to your backpack" : "Could not give %u x %s", n, it.name.c_str());
+                if (!cheats::giveReady()) {
+                    snprintf(buf, sizeof(buf), "%s", cheats::giveHint());
+                } else {
+                    bool ok = cheats::giveItem(it.id, n);
+                    snprintf(buf, sizeof(buf), ok ? "Sent %u x %s to your backpack" : "Could not give %u x %s", n, it.name.c_str());
+                }
                 status = buf;
                 selected = it.id;
             }
@@ -764,7 +803,16 @@ void drawMenu()
         navBeginFrame();
         header();
         tabBar();
-        tabContent();
+        // Tab body: grows with its content, but never past the bottom of the screen (minus the
+        // footer); taller tabs scroll inside it, header, tabs and footer stay in place.
+        float footerH = (10 + 9 + 6 + 2) * g_s + g_font.small->FontSize + ImGui::GetStyle().WindowPadding.y + 4 * g_s;
+        float maxBody = vp->WorkPos.y + vp->WorkSize.y - 24 * g_s - footerH - ImGui::GetCursorScreenPos().y;
+        if (maxBody < 120 * g_s)
+            maxBody = 120 * g_s;
+        ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(FLT_MAX, maxBody));
+        if (ImGui::BeginChild("##tabbody", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY, ImGuiWindowFlags_NoBackground))
+            tabContent();
+        ImGui::EndChild();
         footer();
     }
     ImGui::End();

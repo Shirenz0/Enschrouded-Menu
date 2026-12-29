@@ -9,6 +9,8 @@
 ![Language](https://img.shields.io/badge/C%2B%2B-20-61d4c6?style=for-the-badge&logo=cplusplus&logoColor=white)
 ![Game](https://img.shields.io/badge/Enshrouded-1.0-f59e38?style=for-the-badge)
 
+**Download: [www.enshrouded-menu.com/download](https://www.enshrouded-menu.com/download)**
+
 <br><br>
 
 <img src="docs/images/menu-tabs.gif" alt="E-Menu switching through its tabs" width="408">
@@ -51,7 +53,7 @@ E-Menu is a Vulkan implicit layer that adds a glass style overlay menu to Enshro
 | **World** | Always Day, Freeze Time, Time of Day, Game Speed, Dumb Enemies, Transparent Water, Invisible Water, Water Glow |
 | **Build** | Build Outside Altar, Build in Shroud, Build in Crypts, Altar From Any Distance, Build Range, Build Area Size, Block Material, Free Crafting, No Durability Loss, Max Stack Size, Dragged Item Amount |
 | **Camera** | First Person, Stable Camera Distance, Camera Distance, Center Camera, Menu Brightness (HDR) |
-| **Items** | Every item with its icon, search and group filter; **Give** puts materials, food, ammo and building blocks straight into your backpack |
+| **Items** | Every item with its icon, search and group filter; **Give** puts any item (materials, food, ammo, blocks, weapons, armor, tools) straight into your backpack |
 | **Mods** | Toggle for a Skill Tree data mod (applies after a restart) |
 
 Sliders return to their default value to switch an option off. Toggles with a value (Water Glow, Camera Distance, Block Material, Max Stack Size, Safe Fall Height, Fly) show their slider once switched on.
@@ -151,10 +153,10 @@ A list of every item in the game with its icon, rarity colour, category and stac
 
 | Option | What it does | How to use |
 |---|---|---|
-| **Search** | Shows only items whose name contains the text. | Click the box and type. While the menu is open, keys go to the menu, not the game. |
+| **Search** | Shows only items whose name contains the text. | The search field is ready as soon as you open the tab: just type. **X** clears it. While the menu is open, keys go to the menu, not the game. |
 | **Group** | Materials, Food, Ammo, Building, Weapons, Armor, Tools, Other or All. | `<` and `>` next to the group name. |
 | **Amount** | How many items **Give** puts in: 1, 10, 100 or one full stack. | Pick one of the four buttons. |
-| **Give** | Puts the item into your backpack through the game's own item code, so it tops up existing stacks first, then fills free slots, and is saved like any item you picked up. If the backpack is full, what fits is kept. | Press **Give** on a row. Works for stackable items (materials, food, ammo, blocks). Weapons and armor show *gear later*. |
+| **Give** | Puts the item into your backpack through the game's own item code, so it tops up existing stacks first, then fills free slots, and is saved like any item you picked up. If the backpack is full, what fits is kept. | Press **Give** on a row; the button shows how many you get. Every item can be given. If the chosen amount is more than the item allows, you get the maximum: a weapon or armor piece always comes as 1, a stack never goes past its stack size. |
 
 Give works in your own world (single player, or a world you host) while you are the only player in it. On a dedicated server, or with friends in your world, it stays off for now.
 
@@ -258,7 +260,7 @@ While the menu is open the game does not receive keyboard, mouse or controller i
 
 ### Installer (recommended)
 
-1. Download `EnshroudedMenu-<version>.msi` from [Releases](../../releases/latest).
+1. Download `EnshroudedMenu-<version>.msi` from [www.enshrouded-menu.com/download](https://www.enshrouded-menu.com/download).
 2. Run it. It installs for your Windows user only and needs no administrator rights. Nothing is placed in the game folder.
 3. Start Enshrouded. A small `E-Menu` toast appears in the top right corner; press `F2`.
 
@@ -269,9 +271,9 @@ The installer is not code-signed, so Windows SmartScreen may show "Windows prote
 
 ### Manual install
 
-E-Menu is a regular Vulkan implicit layer: one DLL plus its JSON manifest. The `.zip` on the Releases page contains both plus an `INSTALL.txt`.
+E-Menu is a regular Vulkan implicit layer: one DLL plus its JSON manifest. The `.zip` on the [download page](https://www.enshrouded-menu.com/download) contains both plus an `INSTALL.txt`.
 
-1. Build `EnshroudedMenu.dll` (see below), or take it from the release `.zip`.
+1. Build `EnshroudedMenu.dll` (see below), or take it from the `.zip` on the [download page](https://www.enshrouded-menu.com/download).
 2. Put `EnshroudedMenu.dll` and `layer/EnshroudedMenu.json` together in a folder, for example `%LOCALAPPDATA%\EnshroudedMenu\layer\`.
 3. Register the manifest for your user: add a `DWORD` value named after the full path of the JSON file, with data `0`, under
 
@@ -333,4 +335,5 @@ Code is only patched while every other thread of the game is suspended and none 
 - Built and tested against the Steam version of Enshrouded 1.0.
 - Meant for single player and your own worlds. On servers you do not own, the host decides what counts.
 - A game update can move code around. Options whose patterns no longer match show `N/A` and stay off.
+- The menu does not show up in OBS **Game Capture** or in Steam screenshots (F12): they copy the frame before E-Menu draws on it, so viewers of a stream do not see the menu. To record or show the menu, use OBS **Display Capture** (or Window Capture with the Windows 10 1903+ method).
 - Not affiliated with or endorsed by Keen Games.

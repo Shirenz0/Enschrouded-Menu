@@ -1514,11 +1514,9 @@ void giveCall(void* sys, uint8_t* rbp, uint32_t ent)
         g_give->lastError = 1;
         return;
     }
-    uint8_t gearByte = *(static_cast<uint8_t*>(def) + 0x5DC);
-    if (gearByte & 2) {
-        g_give->lastError = 2;
-        return;
-    }
+    // Single items (gear: def+5DCh bit 1) go through the same handler; the menu limits their
+    // count to the item's max stack (1). Level and rarity fields of the action stay 0, so the
+    // game uses its own defaults for them.
     alignas(16) uint8_t fake[0x20] = {};
     memcpy(fake, def, 0x18);
     *reinterpret_cast<uint16_t*>(fake + 0x14) = uint16_t(g_give->count > 65535 ? 65535 : g_give->count);
@@ -2017,7 +2015,6 @@ const char* giveHint()
         return "Give works only when you are alone in the world for now.";
     switch (g_give->lastError) {
     case 1: return "That item is not known to the game.";
-    case 2: return "Gear comes later.";
     case 4: return "The game refused the item.";
     default: return "";
     }
